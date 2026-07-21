@@ -1,14 +1,18 @@
 name: Wispbyte 自动重启
 
 on:
-#  schedule:
-#    - cron: '20 3 * * *'
+  schedule:
+    - cron: '23 6 * * *'
   workflow_dispatch:
     inputs:
       accounts:
         description: '指定邮箱账号（留空运行全部，多个用逗号分隔）'
         required: false
         default: ''
+
+concurrency:
+  group: wispbyte-restart-${{ github.workflow }}
+  cancel-in-progress: false
 
 permissions:
   actions: write
@@ -28,7 +32,7 @@ jobs:
       - name: 配置 Python 环境
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: 安装系统依赖
         run: |

@@ -770,6 +770,34 @@ def get_servers(sb) -> List[str]:
     return []
 
 
+def get_servers_status(sb, server_ids: List[str]) -> dict:
+    status_script = '''
+        var callback = arguments[arguments.length - 1];
+        fetch('/client/api/servers/status', {
+            method: 'GET',
+            headers: { 'Accept': 'application/json' }
+        })
+        .then(function(res) { return res.json(); })
+        .then(function(data) {
+            var m = {};
+            if (data.servers) data.servers.forEach(function(s) { m[s.identifier] = s.current_state; });
+            callback(m);
+        })
+        .catch(function() { callback({}); });
+    '''
+    try:
+        result = sb.execute_async_script(status_script)
+        if not isinstance(result, dict):
+            log("服务器状态返回类型异常，将全量重启", "WARN")
+            return {}
+        masked = {k: mask_server_id(k) for k in result}
+        log(f"服务器状态: { {masked[k]: result[k] for k in result} }")
+        return result
+    except Exception as e:
+        log(f"获取服务器状态失败，将全量重启: {e}", "WARN")
+        return {}
+
+
 # ====================== 重启服务器（完整流程）======================
 def restart_server(sb, identifier: str) -> bool:
     """
@@ -920,8 +948,24 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
                               f"❌ 未找到服务器\n账号: {mask_email(email)}\n\nWispbyte Auto Restart")
                 return
 
+            server_statuses = get_servers_status(sb, servers)
+            skipped = 0
+            restarted = 0
+            failed = 0
+
             for si, server_id in enumerate(servers, start=1):
+                current_status = server_statuses.get(server_id, '').lower() if isinstance(server_statuses, dict) else ''
+                SKIP_STATES = {'running', 'starting', 'booting', 'installing', 'stopping'}
+                if current_status and any(s in current_status for s in SKIP_STATES):
+                    log(f"服务器 {mask_server_id(server_id)} 状态为 {current_status}，跳过重启")
+                    skipped += 1
+                    continue
+
                 success = restart_server(sb, server_id)
+                if success:
+                    restarted += 1
+                else:
+                    failed += 1
                 suffix = f"done-{si}" if len(servers) > 1 else "done"
                 screenshot = take_screenshot(sb, idx, suffix)
                 status_icon = "✅" if success else "❌"
@@ -933,6 +977,8 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
                     f"Wispbyte Auto Restart"
                 )
                 send_tg_photo(tg_token, tg_chat, screenshot, caption)
+
+            log(f"账号 {idx} 处理完成: 共 {len(servers)} 台服务器，{skipped} 台跳过（已在运行），{restarted} 台重启成功，{failed} 台失败")
 
         except Exception as e:
             log(f"账号 {idx} 处理异常: {e}", "ERROR")
