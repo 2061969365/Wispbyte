@@ -400,25 +400,21 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
             result = sb.execute_script('''
                 var btn = document.getElementById('embedWatchBtn');
                 var panel = document.getElementById('embedPlayBtn');
-                var status = document.getElementById('embedStatus');
-
-                if (!btn || !panel) return {ready: false, reason: 'no_element'};
-
-                var panelDisplay = window.getComputedStyle(panel).display;
-                var btnDisplay = window.getComputedStyle(btn).display;
-                var btnVis = window.getComputedStyle(btn).visibility;
-
-                // panel 必须是 flex（showEmbedPlayButton 设置的）
-                if (panelDisplay === 'none') {
-                    // 检查 embedStatus 当前内容
-                    var statusText = status ? status.textContent : '';
-                    return {ready: false, reason: 'panel_hidden', statusText: statusText};
+                var _st = document.getElementById('embedStatus');
+                var _res = {ready: false, reason: 'unknown'};
+                if (btn && panel) {
+                    var _pd = window.getComputedStyle(panel).display;
+                    if (_pd === 'none') {
+                        _res = {ready: false, reason: 'panel_hidden', statusText: _st ? _st.textContent : ''};
+                    } else {
+                        var _bd = window.getComputedStyle(btn).display;
+                        var _bv = window.getComputedStyle(btn).visibility;
+                        _res = {ready: _bd !== 'none' && _bv !== 'hidden', reason: 'ok'};
+                    }
+                } else {
+                    _res = {ready: false, reason: 'no_element'};
                 }
-
-                return {
-                    ready: btnDisplay !== 'none' && btnVis !== 'hidden',
-                    reason: 'ok'
-                };
+                return _res;
             ''')
 
             if result and result.get('ready'):
