@@ -312,8 +312,8 @@ def _get_page_situation(sb) -> str:
     except Exception:
         return 'unknown'
 
-    # 检查是否在 reward video 页面
-    if "reward-video" in current_url or "reward_video" in current_url:
+    # 检查是否在 reward 页面（URL 含 reward）
+    if "reward" in current_url.lower():
         return 'reward'
 
     # 检查 AdBlocker 拦截页
@@ -339,6 +339,12 @@ def _get_page_situation(sb) -> str:
     except Exception:
         pass
 
+    # 调试日志：未知状态时输出当前 URL
+    try:
+        url = sb.get_current_url()
+        log(f"页面状态未知，当前 URL: {url[:120]}", "WARN")
+    except Exception:
+        pass
     return 'unknown'
 
 
