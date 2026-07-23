@@ -498,10 +498,14 @@ def _wait_for_ad_completion(sb, identifier: str, timeout: int = 300) -> bool:
                 log(f"✅ 广告完成 [rewardDone]: {safe_id}")
                 return True
 
-            # 信号2: 回到控制台
-            if console_path in current_url:
-                log(f"✅ 广告完成 [回到控制台]: {safe_id}")
-                return True
+            # 信号2: 回到控制台（只检查 pathname，避免 return 参数误匹配）
+            try:
+                current_path = sb.execute_script("return window.location.pathname")
+                if console_path in current_path:
+                    log(f"✅ 广告完成 [回到控制台]: {safe_id}")
+                    return True
+            except Exception:
+                pass
 
             # 信号3: embedStatus 显示完成文字
             try:
@@ -518,18 +522,21 @@ def _wait_for_ad_completion(sb, identifier: str, timeout: int = 300) -> bool:
                     text = status_info.get('text', '').lower()
                     if any(kw in text for kw in ['starting', 'saving', 'returning', 'session']):
                         log(f"✅ 广告完成 [embedStatus='{text[:50]}']: {safe_id}")
-                        # 等待实际跳转
                         time.sleep(8)
                         return True
             except Exception:
                 pass
 
-            # 信号4: 离开 reward 页面
-            if "reward-video" not in current_url and elapsed > 10:
-                situation = _get_page_situation(sb)
-                if situation not in ('reward', 'adblocker', 'unknown'):
-                    log(f"✅ 广告完成 [页面已跳转到: {current_url[:80]}]: {safe_id}")
-                    return True
+            # 信号4: 当前 pathname 不含 reward（页面已跳离奖励页）
+            try:
+                current_path = sb.execute_script("return window.location.pathname")
+                if "reward" not in current_path and elapsed > 10:
+                    situation = _get_page_situation(sb)
+                    if situation not in ('reward', 'adblocker', 'unknown'):
+                        log(f"✅ 广告完成 [页面已跳转到: {current_url[:80]}]: {safe_id}")
+                        return True
+            except Exception:
+                pass
 
             if elapsed % 15 == 0:
                 log(f"等待广告完成... [{elapsed}s] URL={current_url[:60]}")
