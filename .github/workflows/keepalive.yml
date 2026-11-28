@@ -1,0 +1,43 @@
+name: GitHub Actions Keep Alive
+
+on:
+  schedule:
+    # 每 3 天 03:17 UTC 触发一次（避开整点拥堵），提交活动记录防止 schedule 被 GitHub 自动停用
+    - cron: '17 3 */3 * *'
+  workflow_dispatch:
+
+concurrency:
+  group: keepalive-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Auto Commit to Keep Alive
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+
+          mkdir -p .github
+          echo "Last active: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" > .github/keep-alive.txt
+
+          git add .github/keep-alive.txt
+
+          if git diff --staged --quiet; then
+            echo "No changes detected."
+          else
+            git commit -m "chore: github actions keep alive [skip ci]"
+            # 拉取远程最新变动并变基，避免并发推送冲突
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
+          echo "Keep alive done."

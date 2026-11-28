@@ -448,17 +448,9 @@ def _wait_for_ad_completion(sb, identifier: str, timeout: int = 300) -> bool:
         elapsed = int(time.time() - start)
         try:
             current_url = sb.get_current_url()
-            if "rewardDone=1" in current_url:
-                log(f"✅ 广告完成 [rewardDone]: {safe_id}")
+            if "rewardDone=1" in current_url or console_path in current_url:
+                log(f"✅ 广告完成: {safe_id}")
                 return True
-            # 只比对真实 pathname，避免 reward 页 return=/.../console 参数造成假阳性
-            try:
-                current_path = sb.execute_script("return window.location.pathname") or ""
-                if console_path in current_path:
-                    log(f"✅ 广告完成 [回到控制台]: {safe_id}")
-                    return True
-            except Exception:
-                pass
             try:
                 status_info = sb.execute_script('''
                     var st = document.getElementById('embedStatus');
@@ -651,34 +643,6 @@ def get_servers(sb) -> List[str]:
         pass
     log("未能获取任何服务器", "ERROR")
     return []
-
-
-def get_servers_status(sb, server_ids: List[str]) -> dict:
-    status_script = '''
-        var callback = arguments[arguments.length - 1];
-        fetch('/client/api/servers/status', {
-            method: 'GET',
-            headers: { 'Accept': 'application/json' }
-        })
-        .then(function(res) { return res.json(); })
-        .then(function(data) {
-            var m = {};
-            if (data.servers) data.servers.forEach(function(s) { m[s.identifier] = s.current_state; });
-            callback(m);
-        })
-        .catch(function() { callback({}); });
-    '''
-    try:
-        result = sb.execute_async_script(status_script)
-        if not isinstance(result, dict):
-            log("服务器状态返回类型异常，将全量重启", "WARN")
-            return {}
-        masked = {mask_server_id(k): result[k] for k in result}
-        log(f"服务器状态: {masked}")
-        return result
-    except Exception as e:
-        log(f"获取服务器状态失败，将全量重启: {e}", "WARN")
-        return {}
 
 
 # ====================== API 辅助函数 ======================
@@ -980,29 +944,15 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
             if not login(sb, email, password):
                 screenshot = take_screenshot(sb, idx, "login-fail")
                 send_tg_photo(tg_token, tg_chat, screenshot,
-                              f"❌ 登录失败\n账号: {mask_email(email)}\n\nWispbyte Auto Restart")
+                              f"❌ 登录失败\n账号: {email}\n\nWispbyte Auto Restart")
                 return
             servers = get_servers(sb)
             if not servers:
                 screenshot = take_screenshot(sb, idx, "no-server")
                 send_tg_photo(tg_token, tg_chat, screenshot,
-                              f"❌ 未找到服务器\n账号: {mask_email(email)}\n\nWispbyte Auto Restart")
+                              f"❌ 未找到服务器\n账号: {email}\n\nWispbyte Auto Restart")
                 return
-
-            server_statuses = get_servers_status(sb, servers) or {}
-            skipped = 0
-            restarted = 0
-            failed = 0
-            # 已在运行/启动中的状态，无需重启，直接跳过（省掉广告+验证码）
-            SKIP_STATES = ('running', 'starting', 'booting', 'installing', 'stopping')
-
             for si, server_id in enumerate(servers, start=1):
-                current_status = str(server_statuses.get(server_id, '')).lower()
-                if current_status and any(s in current_status for s in SKIP_STATES):
-                    log(f"服务器 {mask_server_id(server_id)} 状态为 {current_status}，跳过重启")
-                    skipped += 1
-                    continue
-
                 console_url = CONSOLE_URL_TEMPLATE.format(identifier=server_id)
                 sb.get(console_url)
                 time.sleep(5)
@@ -1012,32 +962,25 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
                     log(f"❌ 控制台连接错误，跳过: {mask_server_id(server_id)}")
                     screenshot = take_screenshot(sb, idx, f"console-error-{si}")
                     send_tg_photo(tg_token, tg_chat, screenshot,
-                                  f"⚠️ 控制台连接错误，跳过重启\n\n账号: {mask_email(email)}\n服务器: {mask_server_id(server_id)}\n\nWispbyte Auto Restart")
+                                  f"⚠️ 控制台连接错误，跳过重启\n\n账号: {email}\n服务器: {server_id}\n\nWispbyte Auto Restart")
                     continue
                 success = restart_server(sb, server_id)
-                if success:
-                    restarted += 1
-                else:
-                    failed += 1
                 suffix = f"done-{si}" if len(servers) > 1 else "done"
                 screenshot = take_screenshot(sb, idx, suffix)
                 status_icon = "✅" if success else "❌"
                 status_text = "重启成功" if success else "重启失败"
                 caption = (
                     f"{status_icon} {status_text}\n\n"
-                    f"账号: {mask_email(email)}\n"
-                    f"服务器: {mask_server_id(server_id)}\n\n"
+                    f"账号: {email}\n"
+                    f"服务器: {server_id}\n\n"
                     f"Wispbyte Auto Restart"
                 )
                 send_tg_photo(tg_token, tg_chat, screenshot, caption)
-
-            log(f"账号 {idx} 处理完成: 共 {len(servers)} 台，跳过 {skipped} 台（已在运行），"
-                f"重启成功 {restarted} 台，失败 {failed} 台")
         except Exception as e:
             log(f"账号 {idx} 处理异常: {e}", "ERROR")
             screenshot = take_screenshot(sb, idx, "exception")
             send_tg_photo(tg_token, tg_chat, screenshot,
-                          f"❌ 脚本异常\n账号: {mask_email(email)}\n信息: {str(e)[:200]}\n\nWispbyte Auto Restart")
+                          f"❌ 脚本异常\n账号: {email}\n信息: {str(e)[:200]}\n\nWispbyte Auto Restart")
 
 
 # ====================== 账号加载 & 入口 ======================
