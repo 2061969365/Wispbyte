@@ -260,68 +260,120 @@ def api_verify_captcha(sb, identifier: str, token: str) -> dict:
     return sb.execute_async_script(script)
 
 
-def solve_turnstile_for_api(sb, identifier: str, timeout: int = 90) -> bool:
+def api_captcha_status_valid(sb) -> bool:
+    """GET /client/api/server/start-captcha/status -> {valid: bool}"""
+    script = '''
+        var callback = arguments[arguments.length - 1];
+        fetch('/client/api/server/start-captcha/status', {
+            method: 'GET',
+            headers: { 'Accept': 'application/json' }
+        })
+        .then(function(r) { return r.json(); })
+        .then(function(d) { callback(!!(d && d.valid)); })
+        .catch(function() { callback(false); });
+    '''
+    try:
+        return bool(sb.execute_async_script(script))
+    except Exception:
+        return False
+
+
+def ensure_turnstile_widget(sb):
+    """确保 turnstile 脚本已加载，并注入一个独立渲染的验证组件（sitekey 取自站点 SPA）。
+    解出的 token 存入 window.__wbTok。"""
+    script = '''
+        var callback = arguments[arguments.length - 1];
+        try {
+            if (!window.__wbTok) window.__wbTok = '';
+            function mount() {
+                try {
+                    if (!window.turnstile) return;
+                    if (document.getElementById('wb-ts-widget')) { callback(true); return; }
+                    var div = document.createElement('div');
+                    div.id = 'wb-ts-widget';
+                    div.style.cssText = 'position:fixed;right:8px;bottom:8px;z-index:2147483647;';
+                    document.body.appendChild(div);
+                    window.turnstile.render('#wb-ts-widget', {
+                        sitekey: '0x4AAAAAABT6wll55Cy1WYrA',
+                        callback: function(t) { window.__wbTok = t; },
+                        'error-callback': function() { window.__wbTokErr = (window.__wbTokErr || 0) + 1; }
+                    });
+                    callback(true);
+                } catch (e) { callback(false); }
+            }
+            if (window.turnstile) { mount(); return; }
+            var s = document.createElement('script');
+            s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+            s.onload = mount;
+            s.onerror = function() { callback(false); };
+            document.head.appendChild(s);
+            setTimeout(function() { callback(!!window.turnstile); }, 8000);
+        } catch (e) { callback(false); }
+    '''
+    try:
+        return bool(sb.execute_async_script(script))
+    except Exception as e:
+        log(f"注入 Turnstile 组件异常: {e!r}", "WARN")
+        return False
+
+
+def wait_turnstile_token(sb, timeout: int = 60) -> str:
+    """轮询获取 token：优先自家注入组件的回调，其次页面/弹窗内的标准输入域。"""
     start = time.time()
-    modal_appeared = False
-    for _ in range(20):
-        try:
-            exists = sb.execute_script('''
-                var el = document.querySelector('.wisp-start-captcha-modal');
-                return !!(el && getComputedStyle(el).display !== 'none');
-            ''')
-            if exists:
-                modal_appeared = True
-                log("CF Turnstile 弹窗已出现")
-                break
-        except Exception:
-            pass
-        time.sleep(1)
-
-    if not modal_appeared:
-        log("CF Turnstile 弹窗未出现，跳过", "WARN")
-        return True
-
     last_click = 0
-    solved = False
     while time.time() - start < timeout:
         try:
-            if check_turnstile_solved(sb):
-                solved = True
-                log("✅ Turnstile 已解决")
-                break
-            now = time.time()
-            if now - last_click > 3:
-                try:
-                    sb.uc_gui_click_captcha()
-                    last_click = now
-                except Exception:
-                    try:
-                        sb.execute_script('''
-                            var el = document.querySelector(
-                                '.wisp-start-captcha-modal .cf-turnstile,' +
-                                '.wisp-start-captcha-modal iframe'
-                            );
-                            if (el) el.click();
-                        ''')
-                        last_click = now
-                    except Exception:
-                        pass
+            tok = sb.execute_script('''
+                if (window.__wbTok && window.__wbTok.length > 20) return window.__wbTok;
+                var inp = document.querySelector('input[name="cf-turnstile-response"]');
+                if (inp && inp.value && inp.value.length > 20) return inp.value;
+                return '';
+            ''') or ''
+            if tok:
+                return tok
         except Exception:
             pass
-        time.sleep(1)
+        now = time.time()
+        if now - last_click > 8:
+            try:
+                sb.uc_gui_click_captcha()
+            except Exception:
+                pass
+            last_click = now
+        time.sleep(2)
+    return ''
 
-    if not solved:
-        log("Turnstile 验证超时", "WARN")
-        return False
 
-    token = extract_turnstile_token(sb)
+def solve_turnstile_for_api(sb, identifier: str, timeout: int = 90) -> bool:
+    """启动验证码门槛处理（终极版，不依赖弹窗 UI 探测）：
+    1. start-captcha/status 已有效 -> 直接放行
+    2. 自注入 turnstile 组件解出 token（等待期间自动点击勾选）
+    3. token POST start-captcha/verify  <- 站点 SPA 自己也是这么提交的
+    4. 复查 status 确认生效
+    """
+    try:
+        if api_captcha_status_valid(sb):
+            log("启动验证码已有效，无需处理")
+            return True
+    except Exception:
+        pass
+
+    log("处理启动验证码（自注入 Turnstile 组件）...")
+    ensure_turnstile_widget(sb)
+    token = wait_turnstile_token(sb, timeout=timeout)
     if not token or len(token) < 20:
-        log("未提取到有效 Turnstile token", "WARN")
+        log("未获取到 Turnstile token，验证失败", "WARN")
         return False
 
-    result = api_verify_captcha(sb, identifier, token)
-    log(f"验证 API 响应: {result.get('message', str(result))}")
-    return True
+    result = api_verify_captcha(sb, identifier, token) or {}
+    log(f"验证 API 响应: {result.get('message') or result.get('error') or result}")
+    try:
+        ok = api_captcha_status_valid(sb)
+        if ok:
+            log("✅ 启动验证已生效")
+        return ok
+    except Exception:
+        return True
 
 
 # ====================== 广告页面处理 ======================
@@ -383,29 +435,45 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
     log(f"等待广告视频加载就绪（最长 {timeout}s）...")
     start = time.time()
     last_log = 0
+    err_logged = 0
     while time.time() - start < timeout:
         elapsed = int(time.time() - start)
+        # 先关掉可能阻塞整个 WebDriver 会话的 alert
         try:
+            alert = sb.driver.switch_to.alert
+            log(f"就绪检测期间关掉 Alert: {str(alert.text)[:60]}")
+            alert.accept()
+        except Exception:
+            pass
+        try:
+            # JS 内部 try/catch，绝不向外抛
             result = sb.execute_script('''
-                var btn = document.getElementById('embedWatchBtn');
-                var panel = document.getElementById('embedPlayBtn');
-                if (!btn || !panel) return {ready: false, reason: 'no_element'};
-                if (window.getComputedStyle(panel).display === 'none') {
-                    return {ready: false, reason: 'panel_hidden'};
+                try {
+                    var btn = document.getElementById('embedWatchBtn');
+                    var panel = document.getElementById('embedPlayBtn');
+                    if (!btn || !panel) return {ready: false, reason: 'no_element'};
+                    if (window.getComputedStyle(panel).display === 'none') {
+                        return {ready: false, reason: 'panel_hidden'};
+                    }
+                    var d = window.getComputedStyle(btn).display;
+                    var v = window.getComputedStyle(btn).visibility;
+                    return {ready: d !== 'none' && v !== 'hidden', reason: 'ok'};
+                } catch (e) {
+                    return {ready: false, reason: 'js_error:' + (e && e.message ? e.message : String(e))};
                 }
-                var d = window.getComputedStyle(btn).display;
-                var v = window.getComputedStyle(btn).visibility;
-                return {ready: d !== 'none' && v !== 'hidden', reason: 'ok'};
             ''')
             if result and result.get('ready'):
                 log("✅ 广告已就绪")
                 return True
             now = time.time()
             if now - last_log >= 15:
-                log(f"广告加载中... [{elapsed}s]")
+                reason = result.get('reason') if isinstance(result, dict) else repr(result)
+                log(f"广告加载中... [{elapsed}s] reason={reason}")
                 last_log = now
         except Exception as e:
-            log(f"检查广告就绪状态异常: {e}", "WARN")
+            err_logged += 1
+            if err_logged <= 3:
+                log(f"检查广告就绪状态异常({err_logged}): {e!r}", "WARN")
         time.sleep(2)
     log(f"⏰ 广告按钮等待超时 ({timeout}s)", "WARN")
     return False
@@ -535,16 +603,22 @@ def _execute_reward_ad_watch(sb, identifier: str) -> bool:
     if not btn_ready:
         if _dismiss_alert_if_present(sb):
             return True
-        if "reward-video" not in sb.get_current_url():
-            log("广告页面已自动跳转")
+        # 只有真实回到控制台才算跳转；venatus-reward-demo-prod 页不含 "reward-video"，
+        # 旧判断会把"仍停在奖励页"误判为已跳转
+        try:
+            path = sb.execute_script("return window.location.pathname") or ""
+        except Exception:
+            path = ""
+        if "/servers/" in path and "/console" in path:
+            log("广告页面已自动跳转回控制台")
             return True
-        log("广告按钮未就绪，继续CF验证", "WARN")
+        log("广告按钮未就绪（可能无广告填充），交给验证码通道处理", "WARN")
         return True
     if _dismiss_alert_if_present(sb):
         return True
     if not _click_watch_ad_btn(sb):
         return True
-    _wait_for_ad_completion(sb, identifier, timeout=300)
+    _wait_for_ad_completion(sb, identifier, timeout=150)
     _dismiss_alert_if_present(sb)
     return True
 
@@ -919,9 +993,15 @@ def restart_server(sb, identifier: str) -> bool:
     else:
         log("安装等待超时", "WARN")
 
-    # Step 7: API 启动
+    # Step 7: API 启动（若广告/claim 已把服务器拉起就不再打扰）
     api_success = False
+    pre_status = str(api_server_status(sb, identifier) or '').lower()
+    if any(s in pre_status for s in ('running', 'starting', 'booting', 'installing')):
+        log(f"服务器已处于 {pre_status}，跳过 API 启动")
+        api_success = True
     for attempt in range(2):
+        if api_success:
+            break
         for action in ("restart", "start"):
             result = api_server_action(sb, identifier, action, retries=2)
             msg = str(result.get("message", result))
@@ -938,9 +1018,8 @@ def restart_server(sb, identifier: str) -> bool:
                         log(f"API {action} 成功（验证码补过后）")
                         api_success = True
                         break
-        if api_success:
-            break
-        time.sleep(10)
+        if not api_success:
+            time.sleep(10)
 
     # Step 8: 轮询（广告/验证码流程可能已直接拉起服务器，无论 API 是否报成功都轮询）
     if wait_for_server_running(sb, identifier, timeout=300):
@@ -955,22 +1034,6 @@ def restart_server(sb, identifier: str) -> bool:
     if click_start_button(sb):
         time.sleep(3)
         # 保底点击同样可能触发广告墙/CF 弹窗，处理后再等待
-        handle_reward_ad_flow(sb, identifier, console_url)
-        solve_turnstile_for_api(sb, identifier, timeout=90)
-        sb.get(console_url)
-        time.sleep(3)
-        if wait_for_server_running(sb, identifier, timeout=300):
-            return True
-
-    # Step 10: 最后一次有界重试——再点一次 Start 触发验证弹窗（广告资格已到账时
-    # 第二次点击通常直接弹验证码而非广告），补过后轮询
-    log("最后一次重试：再次点击 Start 触发验证弹窗...")
-    sb.get(console_url)
-    time.sleep(3)
-    block_ads_modals(sb)
-    dismiss_guide_dialog(sb)
-    if click_start_button(sb):
-        time.sleep(3)
         handle_reward_ad_flow(sb, identifier, console_url)
         solve_turnstile_for_api(sb, identifier, timeout=90)
         sb.get(console_url)
