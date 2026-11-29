@@ -664,9 +664,9 @@ def login(sb, email: str, password: str) -> bool:
     time.sleep(0.5)
     sb.type('input#login-password', password)
     time.sleep(0.5)
-    if not wait_for_turnstile_success(sb, timeout=35):
+    if not wait_for_turnstile_success(sb, timeout=75):
         log("登录 Turnstile 未通过", "ERROR")
-        return False    
+        return False
     log("提交登录...")
     try:
         sb.click('button.auth-submit')
@@ -1078,10 +1078,17 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
             chromium_arg="--disable-blink-features=AutomationControlled") as sb:
         try:
             if not login(sb, email, password):
-                screenshot = take_screenshot(sb, idx, "login-fail")
-                send_tg_photo(tg_token, tg_chat, screenshot,
-                              f"❌ 登录失败\n账号: {email}\n\nWispbyte Auto Restart")
-                return False
+                # 登录失败自动重试：换新页面再来一次，仍失败则换 WARP IP 后第三次
+                log("登录失败，10 秒后自动重试...", "WARN")
+                time.sleep(10)
+                if not login(sb, email, password):
+                    log("二次登录失败，更换 WARP IP 后第三次尝试...", "WARN")
+                    restart_warp()
+                    if not login(sb, email, password):
+                        screenshot = take_screenshot(sb, idx, "login-fail")
+                        send_tg_photo(tg_token, tg_chat, screenshot,
+                                      f"❌ 登录失败（已重试 3 次）\n账号: {email}\n\nWispbyte Auto Restart")
+                        return False
             servers = get_servers(sb)
             if not servers:
                 screenshot = take_screenshot(sb, idx, "no-server")
