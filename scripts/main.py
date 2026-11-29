@@ -507,15 +507,19 @@ def _execute_reward_ad_watch(sb, identifier: str) -> bool:
     current_url = sb.get_current_url()
 
     if "venatus" in current_url:
-        log("检测到 Venatus 广告页，等待自动跳转...")
+        log("检测到 Venatus 广告页，等待自动跳转（最长 150s）...")
         start = time.time()
-        while time.time() - start < 60:
-            if sb.get_current_url() != current_url:
-                log("✅ Venatus 广告页已跳转")
+        redirected = False
+        while time.time() - start < 150:
+            new_url = sb.get_current_url()
+            if new_url != current_url:
+                log(f"✅ Venatus 广告页已跳转: {new_url[:80]}")
+                redirected = True
                 break
-            time.sleep(1)
-        else:
-            time.sleep(15)
+            time.sleep(2)
+        if not redirected:
+            log("Venatus 广告页 150s 未跳转，广告可能未完成，启动资格可能未到账", "WARN")
+        time.sleep(5)
         return True
 
     btn_ready = _wait_for_reward_btn_ready(sb, timeout=90)
@@ -661,16 +665,20 @@ def api_server_action(sb, identifier: str, action: str, retries=2) -> dict:
     for attempt in range(retries):
         try:
             result = sb.execute_async_script(script)
-            if result and not result.get('error') and 'successfully' in str(result.get('message', '')).lower():
+            if not isinstance(result, dict):
+                result = {"error": f"invalid response: {result!r}"}
+            if not result.get('error') and 'successfully' in str(result.get('message', '')).lower():
                 return result
-            elif result and 'An internal server error' in str(result.get('error', '')):
+            if 'An internal server error' in str(result.get('error', '')):
                 log(f"API {action} 500 错误，重试 {attempt+1}/{retries}...", "WARN")
                 time.sleep(10)
             else:
+                log(f"API {action} 未成功: message={result.get('message')!r} error={result.get('error')!r}", "WARN")
                 return result
         except Exception as e:
             log(f"API {action} 异常 ({attempt+1}/{retries}): {e}", "WARN")
             time.sleep(10)
+    log(f"API {action} 重试耗尽，全部失败", "WARN")
     return {"error": "API call failed after retries"}
 
 
@@ -797,7 +805,7 @@ def click_start_button(sb) -> bool:
     return click_power_button_js(sb)
 
 
-def wait_for_server_running(sb, identifier: str, timeout: int = 180) -> bool:
+def wait_for_server_running(sb, identifier: str, timeout: int = 300) -> bool:
     """轮询状态；仅在状态变化或每 30 秒打印一次"""
     safe_id = mask_server_id(identifier)
     log(f"等待服务器 running（最长 {timeout}s）: {safe_id}")
@@ -857,7 +865,7 @@ def restart_server(sb, identifier: str) -> bool:
         msg = str(result.get("message", result))
         if not result.get("error") and 'successfully' in msg.lower():
             log(f"✅ API restart 成功")
-            if wait_for_server_running(sb, identifier, timeout=180):
+            if wait_for_server_running(sb, identifier, timeout=300):
                 return True
         else:
             log(f"API restart 未成功: {msg}", "WARN")
@@ -865,8 +873,13 @@ def restart_server(sb, identifier: str) -> bool:
         time.sleep(3)
         block_ads_modals(sb)
         if click_start_button(sb):
-            time.sleep(5)
-            if wait_for_server_running(sb, identifier, timeout=180):
+            time.sleep(3)
+            # 二次点击同样可能触发广告墙/CF 弹窗，处理后再等待
+            handle_reward_ad_flow(sb, identifier, console_url)
+            solve_turnstile_for_api(sb, identifier, timeout=90)
+            sb.get(console_url)
+            time.sleep(3)
+            if wait_for_server_running(sb, identifier, timeout=300):
                 return True
         log(f"❌ 服务器 {safe_id} 启动失败", "ERROR")
         return False
@@ -913,7 +926,7 @@ def restart_server(sb, identifier: str) -> bool:
 
     # Step 8: 轮询
     if api_success:
-        if wait_for_server_running(sb, identifier, timeout=180):
+        if wait_for_server_running(sb, identifier, timeout=300):
             return True
 
     # Step 9: UI 保底
@@ -923,8 +936,13 @@ def restart_server(sb, identifier: str) -> bool:
     block_ads_modals(sb)
     dismiss_guide_dialog(sb)
     if click_start_button(sb):
-        time.sleep(5)
-        if wait_for_server_running(sb, identifier, timeout=180):
+        time.sleep(3)
+        # 保底点击同样可能触发广告墙/CF 弹窗，处理后再等待
+        handle_reward_ad_flow(sb, identifier, console_url)
+        solve_turnstile_for_api(sb, identifier, timeout=90)
+        sb.get(console_url)
+        time.sleep(3)
+        if wait_for_server_running(sb, identifier, timeout=300):
             return True
 
     log(f"❌ 服务器 {safe_id} 启动失败", "ERROR")
@@ -932,7 +950,7 @@ def restart_server(sb, identifier: str) -> bool:
 
 
 # ====================== 账号处理 ======================
-def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat: str):
+def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat: str) -> bool:
     log(f"{'='*50}")
     log(f"开始处理账号 {idx} | {mask_email(email)}")
     log(f"{'='*50}")
@@ -945,13 +963,14 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
                 screenshot = take_screenshot(sb, idx, "login-fail")
                 send_tg_photo(tg_token, tg_chat, screenshot,
                               f"❌ 登录失败\n账号: {email}\n\nWispbyte Auto Restart")
-                return
+                return False
             servers = get_servers(sb)
             if not servers:
                 screenshot = take_screenshot(sb, idx, "no-server")
                 send_tg_photo(tg_token, tg_chat, screenshot,
                               f"❌ 未找到服务器\n账号: {email}\n\nWispbyte Auto Restart")
-                return
+                return False
+            failed = 0
             for si, server_id in enumerate(servers, start=1):
                 console_url = CONSOLE_URL_TEMPLATE.format(identifier=server_id)
                 sb.get(console_url)
@@ -963,8 +982,11 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
                     screenshot = take_screenshot(sb, idx, f"console-error-{si}")
                     send_tg_photo(tg_token, tg_chat, screenshot,
                                   f"⚠️ 控制台连接错误，跳过重启\n\n账号: {email}\n服务器: {server_id}\n\nWispbyte Auto Restart")
+                    failed += 1
                     continue
                 success = restart_server(sb, server_id)
+                if not success:
+                    failed += 1
                 suffix = f"done-{si}" if len(servers) > 1 else "done"
                 screenshot = take_screenshot(sb, idx, suffix)
                 status_icon = "✅" if success else "❌"
@@ -976,11 +998,13 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
                     f"Wispbyte Auto Restart"
                 )
                 send_tg_photo(tg_token, tg_chat, screenshot, caption)
+            return failed == 0
         except Exception as e:
             log(f"账号 {idx} 处理异常: {e}", "ERROR")
             screenshot = take_screenshot(sb, idx, "exception")
             send_tg_photo(tg_token, tg_chat, screenshot,
                           f"❌ 脚本异常\n账号: {email}\n信息: {str(e)[:200]}\n\nWispbyte Auto Restart")
+            return False
 
 
 # ====================== 账号加载 & 入口 ======================
@@ -990,7 +1014,7 @@ def load_accounts() -> List[Tuple[str, str]]:
         raw = os.environ.get(f"WISPBYTE_{i}")
         if not raw:
             continue
-        parts = raw.split("-----")
+        parts = raw.split("-----", 1)
         if len(parts) >= 2:
             email = parts[0].strip()
             password = parts[1].strip()
@@ -1054,13 +1078,19 @@ def main():
         selected = [(idx, email, password)
                     for idx, (email, password) in enumerate(all_accounts, start=1)]
         log("未指定账号，运行全部账号")
+    all_ok = True
     for run_order, (idx, email, password) in enumerate(selected):
         if run_order > 0:
             restart_warp()
-        process_account(idx, email, password, tg_token, tg_chat)
+        ok = process_account(idx, email, password, tg_token, tg_chat)
+        all_ok = all_ok and ok
         if run_order < len(selected) - 1:
             time.sleep(5)
-    log("所有账号处理完毕")
+    if all_ok:
+        log("所有账号处理完毕")
+    else:
+        log("部分账号/服务器处理失败，请检查日志与截图", "ERROR")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
