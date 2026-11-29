@@ -171,7 +171,7 @@ def dismiss_guide_dialog(sb, quiet=True):
 def has_console_connection_error(sb) -> bool:
     try:
         return bool(sb.execute_script('''
-            (function() {
+            var _r = (function() {
                 var logs = document.querySelectorAll('#consolelogs .log-line');
                 for (var i = 0; i < logs.length; i++) {
                     if (logs[i].textContent.includes('Failed to connect to server console')) {
@@ -179,7 +179,8 @@ def has_console_connection_error(sb) -> bool:
                     }
                 }
                 return false;
-            })()
+            })();
+            return _r
         '''))
     except Exception:
         return False
@@ -189,14 +190,15 @@ def has_console_connection_error(sb) -> bool:
 def check_turnstile_solved(sb) -> bool:
     try:
         return bool(sb.execute_script('''
-            (function() {
+            var _r = (function() {
                 var inp = document.querySelector('input[name="cf-turnstile-response"]');
                 if (inp && inp.value && inp.value.length > 20) return true;
                 var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
                 if (iframe && iframe.getAttribute("data-state") === "solved") return true;
                 var success = document.getElementById('success');
                 return !!(success && getComputedStyle(success).display !== 'none');
-            })()
+            })();
+            return _r
         '''))
     except Exception:
         return False
@@ -229,7 +231,7 @@ def wait_for_turnstile_success(sb, timeout: int = 30) -> bool:
 def extract_turnstile_token(sb) -> str:
     try:
         return sb.execute_script('''
-            (function() {
+            var _r = (function() {
                 var inp = document.querySelector('input[name="cf-turnstile-response"]');
                 if (inp && inp.value) return inp.value;
                 var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
@@ -241,7 +243,8 @@ def extract_turnstile_token(sb) -> str:
                     } catch(e) {}
                 }
                 return '';
-            })()
+            })();
+            return _r
         ''') or ''
     except Exception:
         return ''
@@ -330,12 +333,13 @@ def wait_turnstile_token(sb, timeout: int = 60) -> str:
     while time.time() - start < timeout:
         try:
             tok = sb.execute_script('''
-                (function() {
+                var _r = (function() {
                     if (window.__wbTok && window.__wbTok.length > 20) return window.__wbTok;
                     var inp = document.querySelector('input[name="cf-turnstile-response"]');
                     if (inp && inp.value && inp.value.length > 20) return inp.value;
                     return '';
-                })()
+                })();
+                return _r
             ''') or ''
             if tok:
                 return tok
@@ -394,11 +398,12 @@ def _get_page_situation(sb) -> str:
         return 'reward'
     try:
         adblocker = sb.execute_script('''
-            (function() {
+            var _r = (function() {
                 var box = document.querySelector('.check-box');
                 var title = document.querySelector('.check-title');
                 return !!(box || (title && title.textContent.toLowerCase().includes('adblocker')));
-            })()
+            })();
+            return _r
         ''')
         if adblocker:
             return 'adblocker'
@@ -406,10 +411,11 @@ def _get_page_situation(sb) -> str:
         pass
     try:
         has_embed_btn = sb.execute_script('''
-            (function() {
+            var _r = (function() {
                 return !!(document.getElementById('embedWatchBtn') ||
                           document.getElementById('embedPlayBtn'));
-            })()
+            })();
+            return _r
         ''')
         if has_embed_btn:
             return 'reward'
@@ -458,9 +464,9 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
         except Exception:
             pass
         try:
-            # JS 内部 try/catch + IIFE，任何求值模式下都不向外抛
+            # 普适模式：var _r = IIFE; return _r —— WebDriver 与 CDP 两种求值模式下都传出返回值
             result = sb.execute_script('''
-                (function() {
+                var _r = (function() {
                     try {
                         var btn = document.getElementById('embedWatchBtn');
                         var panel = document.getElementById('embedPlayBtn');
@@ -474,7 +480,8 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
                     } catch (e) {
                         return {ready: false, reason: 'js_error:' + (e && e.message ? e.message : String(e))};
                     }
-                })()
+                })();
+                return _r
             ''')
             if result and result.get('ready'):
                 log("✅ 广告已就绪")
@@ -496,21 +503,23 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
 def _click_watch_ad_btn(sb) -> bool:
     methods = [
         lambda: sb.execute_script('''
-            (function() {
+            var _r = (function() {
                 var btn = document.getElementById('embedWatchBtn');
                 if (!btn) return false;
                 btn.click();
                 return true;
-            })()
+            })();
+            return _r
         '''),
         lambda: (sb.click('#embedWatchBtn') or True),
         lambda: sb.execute_script('''
-            (function() {
+            var _r = (function() {
                 var btn = document.getElementById('embedWatchBtn');
                 if (!btn) return false;
                 btn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
                 return true;
-            })()
+            })();
+            return _r
         '''),
     ]
     for i, method in enumerate(methods, 1):
@@ -539,11 +548,12 @@ def _wait_for_ad_completion(sb, identifier: str, timeout: int = 300) -> bool:
                 return True
             try:
                 status_info = sb.execute_script('''
-                    (function() {
+                    var _r = (function() {
                         var st = document.getElementById('embedStatus');
                         if (!st) return {visible: false, text: ''};
                         return {visible: window.getComputedStyle(st).display !== 'none', text: st.textContent || ''};
-                    })()
+                    })();
+                    return _r
                 ''')
                 if status_info and status_info.get('visible'):
                     text = status_info.get('text', '').lower()
@@ -599,7 +609,7 @@ def _execute_reward_ad_watch(sb, identifier: str) -> bool:
         # 也可能只是自动跳转中转页；先找按钮，有就走标准观看流程。
         try:
             has_embed = bool(sb.execute_script(
-                "(function(){return !!(document.getElementById('embedWatchBtn') || document.getElementById('embedPlayBtn'));})()"))
+                "return (function(){return !!(document.getElementById('embedWatchBtn') || document.getElementById('embedPlayBtn'));})()"))
         except Exception:
             has_embed = False
         if not has_embed:
@@ -626,7 +636,7 @@ def _execute_reward_ad_watch(sb, identifier: str) -> bool:
         # 只有真实回到控制台才算跳转；venatus-reward-demo-prod 页不含 "reward-video"，
         # 旧判断会把"仍停在奖励页"误判为已跳转
         try:
-            path = sb.execute_script("(function(){return window.location.pathname;})()") or ""
+            path = sb.execute_script("return (function(){return window.location.pathname;})()") or ""
         except Exception:
             path = ""
         if "/servers/" in path and "/console" in path:
@@ -693,7 +703,7 @@ def login(sb, email: str, password: str) -> bool:
                 continue
         if not dashboard_ready:
             try:
-                body_len = sb.execute_script("(function(){return document.body.innerText.length;})()")
+                body_len = sb.execute_script("return (function(){return document.body.innerText.length;})()")
                 if body_len and int(body_len) > 100:
                     dashboard_ready = True
             except Exception:
@@ -740,10 +750,11 @@ def get_servers(sb) -> List[str]:
             time.sleep(10)
     try:
         dom_ids = sb.execute_script('''
-            (function() {
+            var _r = (function() {
                 var cards = document.querySelectorAll('[data-server-id], .server-card, .server-item');
                 return Array.from(cards).map(function(el) { return el.getAttribute('data-server-id') || el.id; }).filter(Boolean);
-            })()
+            })();
+            return _r
         ''')
         if dom_ids:
             log(f"从 DOM 提取到 {len(dom_ids)} 台服务器")
@@ -873,7 +884,7 @@ def click_power_button_js(sb):
     """JS 兜底点击；用 IIFE 避免 Illegal return statement"""
     try:
         result = sb.execute_script('''
-            (function() {
+            var _r = (function() {
                 var buttons = document.querySelectorAll('button');
                 for (var i = 0; i < buttons.length; i++) {
                     if ((buttons[i].textContent || '').trim() === 'Restart') {
@@ -888,7 +899,8 @@ def click_power_button_js(sb):
                     }
                 }
                 return null;
-            })()
+            })();
+            return _r
         ''')
         if result:
             log(f"✅ 已通过 JS 点击 {result} 按钮")
@@ -1068,33 +1080,25 @@ def restart_server(sb, identifier: str) -> bool:
 
 
 # ====================== 账号处理 ======================
-def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat: str) -> bool:
-    log(f"{'='*50}")
-    log(f"开始处理账号 {idx} | {mask_email(email)}")
-    log(f"{'='*50}")
+def _process_account_once(idx: int, email: str, password: str,
+                          tg_token: str, tg_chat: str) -> str:
+    """单次完整流程（独立 SB 会话）。返回 'ok' | 'login_fail' | 'partial_fail' | 'exception'"""
     user_data_dir = tempfile.mkdtemp(prefix=f"wisp_usr_{idx}_")
     with SB(uc=True, test=True, locale="en", headed=False,
             user_data_dir=user_data_dir,
             chromium_arg="--disable-blink-features=AutomationControlled") as sb:
         try:
             if not login(sb, email, password):
-                # 登录失败自动重试：换新页面再来一次，仍失败则换 WARP IP 后第三次
-                log("登录失败，10 秒后自动重试...", "WARN")
-                time.sleep(10)
-                if not login(sb, email, password):
-                    log("二次登录失败，更换 WARP IP 后第三次尝试...", "WARN")
-                    restart_warp()
-                    if not login(sb, email, password):
-                        screenshot = take_screenshot(sb, idx, "login-fail")
-                        send_tg_photo(tg_token, tg_chat, screenshot,
-                                      f"❌ 登录失败（已重试 3 次）\n账号: {email}\n\nWispbyte Auto Restart")
-                        return False
+                screenshot = take_screenshot(sb, idx, "login-fail")
+                send_tg_photo(tg_token, tg_chat, screenshot,
+                              f"❌ 登录失败\n账号: {email}\n\nWispbyte Auto Restart")
+                return 'login_fail'
             servers = get_servers(sb)
             if not servers:
                 screenshot = take_screenshot(sb, idx, "no-server")
                 send_tg_photo(tg_token, tg_chat, screenshot,
                               f"❌ 未找到服务器\n账号: {email}\n\nWispbyte Auto Restart")
-                return False
+                return 'partial_fail'
             failed = 0
             for si, server_id in enumerate(servers, start=1):
                 console_url = CONSOLE_URL_TEMPLATE.format(identifier=server_id)
@@ -1123,13 +1127,35 @@ def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat:
                     f"Wispbyte Auto Restart"
                 )
                 send_tg_photo(tg_token, tg_chat, screenshot, caption)
-            return failed == 0
+            return 'ok' if failed == 0 else 'partial_fail'
         except Exception as e:
             log(f"账号 {idx} 处理异常: {e}", "ERROR")
             screenshot = take_screenshot(sb, idx, "exception")
             send_tg_photo(tg_token, tg_chat, screenshot,
                           f"❌ 脚本异常\n账号: {email}\n信息: {str(e)[:200]}\n\nWispbyte Auto Restart")
+            return 'exception'
+
+
+def process_account(idx: int, email: str, password: str, tg_token: str, tg_chat: str) -> bool:
+    log(f"{'='*50}")
+    log(f"开始处理账号 {idx} | {mask_email(email)}")
+    log(f"{'='*50}")
+    # 会话级重试：每次重试用全新 SB 会话 + 换 WARP IP。
+    # （会话内重开 uc_open_with_reconnect 会把浏览器搞死，已证不可行）
+    # 仅登录失败/异常时重试；已登录但部分服务器失败则直接报红。
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        if attempt > 1:
+            log(f"账号 {idx} 第 {attempt}/{max_attempts} 次尝试（新会话 + 新 IP）...", "WARN")
+            restart_warp()
+            time.sleep(5)
+        status = _process_account_once(idx, email, password, tg_token, tg_chat)
+        if status == 'ok':
+            return True
+        if status == 'partial_fail':
             return False
+        log(f"账号 {idx} 本次结果: {status}", "WARN")
+    return False
 
 
 # ====================== 账号加载 & 入口 ======================
