@@ -171,13 +171,15 @@ def dismiss_guide_dialog(sb, quiet=True):
 def has_console_connection_error(sb) -> bool:
     try:
         return bool(sb.execute_script('''
-            var logs = document.querySelectorAll('#consolelogs .log-line');
-            for (var i = 0; i < logs.length; i++) {
-                if (logs[i].textContent.includes('Failed to connect to server console')) {
-                    return true;
+            (function() {
+                var logs = document.querySelectorAll('#consolelogs .log-line');
+                for (var i = 0; i < logs.length; i++) {
+                    if (logs[i].textContent.includes('Failed to connect to server console')) {
+                        return true;
+                    }
                 }
-            }
-            return false;
+                return false;
+            })()
         '''))
     except Exception:
         return False
@@ -187,12 +189,14 @@ def has_console_connection_error(sb) -> bool:
 def check_turnstile_solved(sb) -> bool:
     try:
         return bool(sb.execute_script('''
-            var inp = document.querySelector('input[name="cf-turnstile-response"]');
-            if (inp && inp.value && inp.value.length > 20) return true;
-            var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-            if (iframe && iframe.getAttribute("data-state") === "solved") return true;
-            var success = document.getElementById('success');
-            return !!(success && getComputedStyle(success).display !== 'none');
+            (function() {
+                var inp = document.querySelector('input[name="cf-turnstile-response"]');
+                if (inp && inp.value && inp.value.length > 20) return true;
+                var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                if (iframe && iframe.getAttribute("data-state") === "solved") return true;
+                var success = document.getElementById('success');
+                return !!(success && getComputedStyle(success).display !== 'none');
+            })()
         '''))
     except Exception:
         return False
@@ -225,17 +229,19 @@ def wait_for_turnstile_success(sb, timeout: int = 30) -> bool:
 def extract_turnstile_token(sb) -> str:
     try:
         return sb.execute_script('''
-            var inp = document.querySelector('input[name="cf-turnstile-response"]');
-            if (inp && inp.value) return inp.value;
-            var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-            if (iframe && iframe.contentWindow) {
-                try {
-                    var doc = iframe.contentWindow.document;
-                    var resp = doc.querySelector('input[name="cf-turnstile-response"]');
-                    if (resp && resp.value) return resp.value;
-                } catch(e) {}
-            }
-            return '';
+            (function() {
+                var inp = document.querySelector('input[name="cf-turnstile-response"]');
+                if (inp && inp.value) return inp.value;
+                var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                if (iframe && iframe.contentWindow) {
+                    try {
+                        var doc = iframe.contentWindow.document;
+                        var resp = doc.querySelector('input[name="cf-turnstile-response"]');
+                        if (resp && resp.value) return resp.value;
+                    } catch(e) {}
+                }
+                return '';
+            })()
         ''') or ''
     except Exception:
         return ''
@@ -324,10 +330,12 @@ def wait_turnstile_token(sb, timeout: int = 60) -> str:
     while time.time() - start < timeout:
         try:
             tok = sb.execute_script('''
-                if (window.__wbTok && window.__wbTok.length > 20) return window.__wbTok;
-                var inp = document.querySelector('input[name="cf-turnstile-response"]');
-                if (inp && inp.value && inp.value.length > 20) return inp.value;
-                return '';
+                (function() {
+                    if (window.__wbTok && window.__wbTok.length > 20) return window.__wbTok;
+                    var inp = document.querySelector('input[name="cf-turnstile-response"]');
+                    if (inp && inp.value && inp.value.length > 20) return inp.value;
+                    return '';
+                })()
             ''') or ''
             if tok:
                 return tok
@@ -360,7 +368,7 @@ def solve_turnstile_for_api(sb, identifier: str, timeout: int = 90) -> bool:
 
     log("处理启动验证码（自注入 Turnstile 组件）...")
     ensure_turnstile_widget(sb)
-    token = wait_turnstile_token(sb, timeout=timeout)
+    token = wait_turnstile_token(sb, timeout=120)
     if not token or len(token) < 20:
         log("未获取到 Turnstile token，验证失败", "WARN")
         return False
@@ -386,9 +394,11 @@ def _get_page_situation(sb) -> str:
         return 'reward'
     try:
         adblocker = sb.execute_script('''
-            var box = document.querySelector('.check-box');
-            var title = document.querySelector('.check-title');
-            return !!(box || (title && title.textContent.toLowerCase().includes('adblocker')));
+            (function() {
+                var box = document.querySelector('.check-box');
+                var title = document.querySelector('.check-title');
+                return !!(box || (title && title.textContent.toLowerCase().includes('adblocker')));
+            })()
         ''')
         if adblocker:
             return 'adblocker'
@@ -396,8 +406,10 @@ def _get_page_situation(sb) -> str:
         pass
     try:
         has_embed_btn = sb.execute_script('''
-            return !!(document.getElementById('embedWatchBtn') || 
-                      document.getElementById('embedPlayBtn'));
+            (function() {
+                return !!(document.getElementById('embedWatchBtn') ||
+                          document.getElementById('embedPlayBtn'));
+            })()
         ''')
         if has_embed_btn:
             return 'reward'
@@ -446,21 +458,23 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
         except Exception:
             pass
         try:
-            # JS 内部 try/catch，绝不向外抛
+            # JS 内部 try/catch + IIFE，任何求值模式下都不向外抛
             result = sb.execute_script('''
-                try {
-                    var btn = document.getElementById('embedWatchBtn');
-                    var panel = document.getElementById('embedPlayBtn');
-                    if (!btn || !panel) return {ready: false, reason: 'no_element'};
-                    if (window.getComputedStyle(panel).display === 'none') {
-                        return {ready: false, reason: 'panel_hidden'};
+                (function() {
+                    try {
+                        var btn = document.getElementById('embedWatchBtn');
+                        var panel = document.getElementById('embedPlayBtn');
+                        if (!btn || !panel) return {ready: false, reason: 'no_element'};
+                        if (window.getComputedStyle(panel).display === 'none') {
+                            return {ready: false, reason: 'panel_hidden'};
+                        }
+                        var d = window.getComputedStyle(btn).display;
+                        var v = window.getComputedStyle(btn).visibility;
+                        return {ready: d !== 'none' && v !== 'hidden', reason: 'ok'};
+                    } catch (e) {
+                        return {ready: false, reason: 'js_error:' + (e && e.message ? e.message : String(e))};
                     }
-                    var d = window.getComputedStyle(btn).display;
-                    var v = window.getComputedStyle(btn).visibility;
-                    return {ready: d !== 'none' && v !== 'hidden', reason: 'ok'};
-                } catch (e) {
-                    return {ready: false, reason: 'js_error:' + (e && e.message ? e.message : String(e))};
-                }
+                })()
             ''')
             if result and result.get('ready'):
                 log("✅ 广告已就绪")
@@ -482,17 +496,21 @@ def _wait_for_reward_btn_ready(sb, timeout: int = 90) -> bool:
 def _click_watch_ad_btn(sb) -> bool:
     methods = [
         lambda: sb.execute_script('''
-            var btn = document.getElementById('embedWatchBtn');
-            if (!btn) return false;
-            btn.click();
-            return true;
+            (function() {
+                var btn = document.getElementById('embedWatchBtn');
+                if (!btn) return false;
+                btn.click();
+                return true;
+            })()
         '''),
         lambda: (sb.click('#embedWatchBtn') or True),
         lambda: sb.execute_script('''
-            var btn = document.getElementById('embedWatchBtn');
-            if (!btn) return false;
-            btn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
-            return true;
+            (function() {
+                var btn = document.getElementById('embedWatchBtn');
+                if (!btn) return false;
+                btn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+                return true;
+            })()
         '''),
     ]
     for i, method in enumerate(methods, 1):
@@ -521,9 +539,11 @@ def _wait_for_ad_completion(sb, identifier: str, timeout: int = 300) -> bool:
                 return True
             try:
                 status_info = sb.execute_script('''
-                    var st = document.getElementById('embedStatus');
-                    if (!st) return {visible: false, text: ''};
-                    return {visible: window.getComputedStyle(st).display !== 'none', text: st.textContent || ''};
+                    (function() {
+                        var st = document.getElementById('embedStatus');
+                        if (!st) return {visible: false, text: ''};
+                        return {visible: window.getComputedStyle(st).display !== 'none', text: st.textContent || ''};
+                    })()
                 ''')
                 if status_info and status_info.get('visible'):
                     text = status_info.get('text', '').lower()
@@ -579,7 +599,7 @@ def _execute_reward_ad_watch(sb, identifier: str) -> bool:
         # 也可能只是自动跳转中转页；先找按钮，有就走标准观看流程。
         try:
             has_embed = bool(sb.execute_script(
-                "return !!(document.getElementById('embedWatchBtn') || document.getElementById('embedPlayBtn'))"))
+                "(function(){return !!(document.getElementById('embedWatchBtn') || document.getElementById('embedPlayBtn'));})()"))
         except Exception:
             has_embed = False
         if not has_embed:
@@ -599,14 +619,14 @@ def _execute_reward_ad_watch(sb, identifier: str) -> bool:
             return True
         log("Venatus 页带广告播放按钮，进入标准观看流程")
 
-    btn_ready = _wait_for_reward_btn_ready(sb, timeout=90)
+    btn_ready = _wait_for_reward_btn_ready(sb, timeout=60)
     if not btn_ready:
         if _dismiss_alert_if_present(sb):
             return True
         # 只有真实回到控制台才算跳转；venatus-reward-demo-prod 页不含 "reward-video"，
         # 旧判断会把"仍停在奖励页"误判为已跳转
         try:
-            path = sb.execute_script("return window.location.pathname") or ""
+            path = sb.execute_script("(function(){return window.location.pathname;})()") or ""
         except Exception:
             path = ""
         if "/servers/" in path and "/console" in path:
@@ -673,7 +693,7 @@ def login(sb, email: str, password: str) -> bool:
                 continue
         if not dashboard_ready:
             try:
-                body_len = sb.execute_script("return document.body.innerText.length")
+                body_len = sb.execute_script("(function(){return document.body.innerText.length;})()")
                 if body_len and int(body_len) > 100:
                     dashboard_ready = True
             except Exception:
@@ -720,8 +740,10 @@ def get_servers(sb) -> List[str]:
             time.sleep(10)
     try:
         dom_ids = sb.execute_script('''
-            var cards = document.querySelectorAll('[data-server-id], .server-card, .server-item');
-            return Array.from(cards).map(function(el) { return el.getAttribute('data-server-id') || el.id; }).filter(Boolean);
+            (function() {
+                var cards = document.querySelectorAll('[data-server-id], .server-card, .server-item');
+                return Array.from(cards).map(function(el) { return el.getAttribute('data-server-id') || el.id; }).filter(Boolean);
+            })()
         ''')
         if dom_ids:
             log(f"从 DOM 提取到 {len(dom_ids)} 台服务器")
