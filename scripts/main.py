@@ -507,20 +507,29 @@ def _execute_reward_ad_watch(sb, identifier: str) -> bool:
     current_url = sb.get_current_url()
 
     if "venatus" in current_url:
-        log("检测到 Venatus 广告页，等待自动跳转（最长 150s）...")
-        start = time.time()
-        redirected = False
-        while time.time() - start < 150:
-            new_url = sb.get_current_url()
-            if new_url != current_url:
-                log(f"✅ Venatus 广告页已跳转: {new_url[:80]}")
-                redirected = True
-                break
-            time.sleep(2)
-        if not redirected:
-            log("Venatus 广告页 150s 未跳转，广告可能未完成，启动资格可能未到账", "WARN")
-        time.sleep(5)
-        return True
+        # venatus 页可能就是带 embedWatchBtn 的奖励页（需要点击开播），
+        # 也可能只是自动跳转中转页；先找按钮，有就走标准观看流程。
+        try:
+            has_embed = bool(sb.execute_script(
+                "return !!(document.getElementById('embedWatchBtn') || document.getElementById('embedPlayBtn'))"))
+        except Exception:
+            has_embed = False
+        if not has_embed:
+            log("检测到 Venatus 中转广告页（无播放按钮），等待自动跳转（最长 150s）...")
+            start = time.time()
+            redirected = False
+            while time.time() - start < 150:
+                new_url = sb.get_current_url()
+                if new_url != current_url:
+                    log(f"✅ Venatus 广告页已跳转: {new_url[:80]}")
+                    redirected = True
+                    break
+                time.sleep(2)
+            if not redirected:
+                log("Venatus 广告页 150s 未跳转，广告可能未完成，启动资格可能未到账", "WARN")
+            time.sleep(5)
+            return True
+        log("Venatus 页带广告播放按钮，进入标准观看流程")
 
     btn_ready = _wait_for_reward_btn_ready(sb, timeout=90)
     if not btn_ready:
@@ -915,19 +924,27 @@ def restart_server(sb, identifier: str) -> bool:
     for attempt in range(2):
         for action in ("restart", "start"):
             result = api_server_action(sb, identifier, action, retries=2)
-            msg = result.get("message", str(result))
+            msg = str(result.get("message", result))
             if not result.get("error") and 'successfully' in str(msg).lower():
                 log(f"API {action} 成功")
                 api_success = True
                 break
+            # 验证码门槛：当场补验证再重试一次
+            if 'CAPTCHA' in str(result.get('error', '')):
+                log("API 报验证码门槛，尝试补过 Turnstile 后重试...", "WARN")
+                if solve_turnstile_for_api(sb, identifier, timeout=90):
+                    result = api_server_action(sb, identifier, action, retries=1)
+                    if not result.get('error') and 'successfully' in str(result.get('message', '')).lower():
+                        log(f"API {action} 成功（验证码补过后）")
+                        api_success = True
+                        break
         if api_success:
             break
         time.sleep(10)
 
-    # Step 8: 轮询
-    if api_success:
-        if wait_for_server_running(sb, identifier, timeout=300):
-            return True
+    # Step 8: 轮询（广告/验证码流程可能已直接拉起服务器，无论 API 是否报成功都轮询）
+    if wait_for_server_running(sb, identifier, timeout=300):
+        return True
 
     # Step 9: UI 保底
     log("启动保底 UI 方案...")
@@ -938,6 +955,22 @@ def restart_server(sb, identifier: str) -> bool:
     if click_start_button(sb):
         time.sleep(3)
         # 保底点击同样可能触发广告墙/CF 弹窗，处理后再等待
+        handle_reward_ad_flow(sb, identifier, console_url)
+        solve_turnstile_for_api(sb, identifier, timeout=90)
+        sb.get(console_url)
+        time.sleep(3)
+        if wait_for_server_running(sb, identifier, timeout=300):
+            return True
+
+    # Step 10: 最后一次有界重试——再点一次 Start 触发验证弹窗（广告资格已到账时
+    # 第二次点击通常直接弹验证码而非广告），补过后轮询
+    log("最后一次重试：再次点击 Start 触发验证弹窗...")
+    sb.get(console_url)
+    time.sleep(3)
+    block_ads_modals(sb)
+    dismiss_guide_dialog(sb)
+    if click_start_button(sb):
+        time.sleep(3)
         handle_reward_ad_flow(sb, identifier, console_url)
         solve_turnstile_for_api(sb, identifier, timeout=90)
         sb.get(console_url)
