@@ -3,6 +3,8 @@ name: Wispbyte 自动重启
 on:
   schedule:
     - cron: '20 3 * * *'
+    # 恢复班次：覆盖 CPU 惩罚解禁后的补启动（如 15:04 UTC 解禁的惩罚）
+    - cron: '20 15 * * *'
   workflow_dispatch:
     inputs:
       accounts:

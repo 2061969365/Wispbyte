@@ -5,6 +5,7 @@ import sys
 import time
 import json
 import logging
+import re
 import tempfile
 import subprocess
 from pathlib import Path
@@ -948,7 +949,50 @@ def wait_for_server_running(sb, identifier: str, timeout: int = 300) -> bool:
 
 
 # ====================== 重启服务器 ======================
-def restart_server(sb, identifier: str) -> bool:
+COOLDOWN_RE = re.compile(r"until (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC")
+
+
+def parse_cooldown(*texts) -> str:
+    """从 API 错误里提取平台 CPU 惩罚解禁时间（'YYYY-MM-DD HH:MM' UTC）；无冷却返回 ''"""
+    for t in texts:
+        if not t:
+            continue
+        m = COOLDOWN_RE.search(str(t))
+        if m:
+            return m.group(1)
+    return ''
+
+
+def cooldown_seconds_left(resume_str: str):
+    try:
+        dt = datetime.strptime(resume_str, "%Y-%m-%d %H:%M")
+        return (dt - datetime.utcnow()).total_seconds()
+    except Exception:
+        return None
+
+
+def _cooldown_gate(sb, identifier: str, resume: str) -> str:
+    """平台 CPU 惩罚冷却：短冷却等解禁重试一次（成功 'ok'），否则 'deferred'"""
+    safe_id = mask_server_id(identifier)
+    left = cooldown_seconds_left(resume)
+    left_min = (left or 0) / 60
+    log(f"⏸ 平台 CPU 惩罚冷却中，解禁时间: {resume} UTC（约 {left_min:.0f} 分钟后）", "WARN")
+    print(f"::warning title=Wispbyte CPU 惩罚冷却::服务器 {safe_id} 因 CPU 惩罚冷却至 {resume} UTC，本次跳过自动启动")
+    if left is not None and 0 < left <= 25 * 60:
+        wait_s = int(left) + 30
+        log(f"冷却不足 25 分钟，等待 {wait_s} 秒后自动重试启动...", "WARN")
+        time.sleep(wait_s)
+        result = api_server_action(sb, identifier, "start", retries=1)
+        if not result.get('error') and 'successfully' in str(result.get('message', '')).lower():
+            log("✅ 冷却结束后重试启动成功")
+            return 'ok'
+        resume = parse_cooldown(result.get('error'), result.get('message')) or resume
+    log(f"⏸ 服务器 {safe_id} 本次跳过（解禁 {resume} UTC），后续班次自动补启", "WARN")
+    return 'deferred'
+
+
+def restart_server(sb, identifier: str) -> str:
+    """执行重启/启动流程。返回 'ok' | 'deferred'（平台冷却跳过）| 'fail'"""
     console_url = CONSOLE_URL_TEMPLATE.format(identifier=identifier)
     safe_id = mask_server_id(identifier)
     log(f"{'─'*40}")
@@ -980,12 +1024,18 @@ def restart_server(sb, identifier: str) -> bool:
         log("UI 点击失败，直接调用 API restart 保底...", "WARN")
         result = api_server_action(sb, identifier, "restart", retries=2)
         msg = str(result.get("message", result))
-        if not result.get("error") and 'successfully' in msg.lower():
+        if not result.get('error') and 'successfully' in msg.lower():
             log(f"✅ API restart 成功")
             if wait_for_server_running(sb, identifier, timeout=300):
-                return True
+                return 'ok'
         else:
             log(f"API restart 未成功: {msg}", "WARN")
+            cd = parse_cooldown(result.get('error'), result.get('message'))
+            if cd:
+                st = _cooldown_gate(sb, identifier, cd)
+                if st == 'ok':
+                    return 'ok' if wait_for_server_running(sb, identifier, timeout=300) else 'fail'
+                return 'deferred'
         sb.get(console_url)
         time.sleep(3)
         block_ads_modals(sb)
@@ -997,9 +1047,9 @@ def restart_server(sb, identifier: str) -> bool:
             sb.get(console_url)
             time.sleep(3)
             if wait_for_server_running(sb, identifier, timeout=300):
-                return True
+                return 'ok'
         log(f"❌ 服务器 {safe_id} 启动失败", "ERROR")
-        return False
+        return 'fail'
 
     time.sleep(3)
 
@@ -1039,10 +1089,18 @@ def restart_server(sb, identifier: str) -> bool:
         for action in ("restart", "start"):
             result = api_server_action(sb, identifier, action, retries=2)
             msg = str(result.get("message", result))
-            if not result.get("error") and 'successfully' in str(msg).lower():
+            if not result.get('error') and 'successfully' in str(msg).lower():
                 log(f"API {action} 成功")
                 api_success = True
                 break
+            # 平台 CPU 惩罚冷却：短冷却等解禁重试，长冷却跳过（不算失败）
+            cd = parse_cooldown(result.get('error'), result.get('message'))
+            if cd:
+                st = _cooldown_gate(sb, identifier, cd)
+                if st == 'ok':
+                    api_success = True
+                    break
+                return 'deferred'
             # 验证码门槛：当场补验证再重试一次
             if 'CAPTCHA' in str(result.get('error', '')):
                 log("API 报验证码门槛，尝试补过 Turnstile 后重试...", "WARN")
@@ -1057,7 +1115,7 @@ def restart_server(sb, identifier: str) -> bool:
 
     # Step 8: 轮询（广告/验证码流程可能已直接拉起服务器，无论 API 是否报成功都轮询）
     if wait_for_server_running(sb, identifier, timeout=300):
-        return True
+        return 'ok'
 
     # Step 9: UI 保底
     log("启动保底 UI 方案...")
@@ -1073,10 +1131,10 @@ def restart_server(sb, identifier: str) -> bool:
         sb.get(console_url)
         time.sleep(3)
         if wait_for_server_running(sb, identifier, timeout=300):
-            return True
+            return 'ok'
 
     log(f"❌ 服务器 {safe_id} 启动失败", "ERROR")
-    return False
+    return 'fail'
 
 
 # ====================== 账号处理 ======================
@@ -1100,6 +1158,7 @@ def _process_account_once(idx: int, email: str, password: str,
                               f"❌ 未找到服务器\n账号: {email}\n\nWispbyte Auto Restart")
                 return 'partial_fail'
             failed = 0
+            deferred = 0
             for si, server_id in enumerate(servers, start=1):
                 console_url = CONSOLE_URL_TEMPLATE.format(identifier=server_id)
                 sb.get(console_url)
@@ -1113,13 +1172,22 @@ def _process_account_once(idx: int, email: str, password: str,
                                   f"⚠️ 控制台连接错误，跳过重启\n\n账号: {email}\n服务器: {server_id}\n\nWispbyte Auto Restart")
                     failed += 1
                     continue
-                success = restart_server(sb, server_id)
-                if not success:
+                status = restart_server(sb, server_id)
+                if status == 'deferred':
+                    deferred += 1
+                elif status != 'ok':
                     failed += 1
                 suffix = f"done-{si}" if len(servers) > 1 else "done"
                 screenshot = take_screenshot(sb, idx, suffix)
-                status_icon = "✅" if success else "❌"
-                status_text = "重启成功" if success else "重启失败"
+                if status == 'ok':
+                    status_icon = "✅"
+                    status_text = "重启成功"
+                elif status == 'deferred':
+                    status_icon = "⏸"
+                    status_text = "平台 CPU 惩罚冷却，跳过（解禁后自动补启）"
+                else:
+                    status_icon = "❌"
+                    status_text = "重启失败"
                 caption = (
                     f"{status_icon} {status_text}\n\n"
                     f"账号: {email}\n"
@@ -1127,6 +1195,7 @@ def _process_account_once(idx: int, email: str, password: str,
                     f"Wispbyte Auto Restart"
                 )
                 send_tg_photo(tg_token, tg_chat, screenshot, caption)
+            log(f"账号 {idx} 处理完成: 共 {len(servers)} 台，冷却跳过 {deferred} 台，失败 {failed} 台")
             return 'ok' if failed == 0 else 'partial_fail'
         except Exception as e:
             log(f"账号 {idx} 处理异常: {e}", "ERROR")
