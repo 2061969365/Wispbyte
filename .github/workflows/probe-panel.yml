@@ -1,0 +1,74 @@
+name: 面板 CPU 口径探针
+
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: '采样次数'
+        default: '6'
+      interval:
+        description: '采样间隔（秒）'
+        default: '10'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wispbyte-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: 只读探测面板 CPU 口径
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb ffmpeg unzip curl
+          wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo dpkg -i /tmp/chrome.deb || sudo apt-get install -f -y -qq
+          python -m pip install --upgrade pip -q
+          pip install -q seleniumbase==4.59.1 pyvirtualdisplay requests
+
+      - name: 启用 WARP
+        uses: fscarmen/warp-on-actions@v1.3
+        with:
+          stack: dual
+          mode: client
+
+      - name: 探测（只读，不重启服务器）
+        env:
+          WISPBYTE_1: ${{ secrets.WISPBYTE_1 }}
+          WISPBYTE_2: ${{ secrets.WISPBYTE_2 }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python -u scripts/probe_panel.py --samples ${{ inputs.samples }} --interval ${{ inputs.interval }}
+
+      - name: 结果摘要
+        if: always()
+        run: |
+          if [ -f output/panel.jsonl ]; then
+            echo '## 面板 CPU 采样' >> "$GITHUB_STEP_SUMMARY"
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat output/panel.jsonl >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: panel-probe
+          path: |
+            output/panel.jsonl
+            output/panel-raw.json
+            output/screenshots/*.png
+          retention-days: 14
+          if-no-files-found: warn
