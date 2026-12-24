@@ -180,17 +180,33 @@ def solve_turnstile(page, timeout_s=75, tag="Turnstile") -> bool:
             if page.evaluate(CHECK_TS_SOLVED_JS):
                 log(f"✅ {tag} 验证成功")
                 return True
-            box = page.evaluate(WB_BOX_JS)
-            if box:
-                offset = 27 if attempt % 3 != 2 else 96
+            boxes = []
+            try:
+                for f in page.frames:
+                    if "challenges.cloudflare.com" in (f.url or ""):
+                        try:
+                            el = f.frame_element()
+                            b = el.bounding_box() if el else None
+                            if b and b["width"] >= 100 and b["height"] >= 20:
+                                boxes.append({"x": b["x"], "y": b["y"], "w": b["width"], "h": b["height"]})
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            if not boxes:
+                b0 = page.evaluate(WB_BOX_JS)
+                if b0:
+                    boxes.append(b0)
+            if boxes:
+                box = boxes[attempt % len(boxes)]
+                offset = 27 if attempt % 3 != 2 else min(90, box["w"] * 0.3)
                 x, y = box["x"] + offset, box["y"] + box["h"] / 2
                 try:
                     page.mouse.move(x - 45, y + 22, steps=8)
                     time.sleep(0.12)
                     page.mouse.move(x, y, steps=6)
                     page.mouse.click(x, y)
-                    if attempt % 3 == 0:
-                        log(f"尝试点击 {tag} ({int(x)},{int(y)})")
+                    log(f"尝试点击 {tag} ({int(x)},{int(y)}) 第 {attempt + 1} 次")
                 except Exception:
                     pass
                 attempt += 1
@@ -777,7 +793,7 @@ def restart_server(page, identifier: str) -> str:
 
 # ====================== 账号处理 ======================
 def _process_account_once(idx: int, email: str, password: str, tg_token: str, tg_chat: str) -> str:
-    with Camoufox(headless=False, humanize=True, geoip=True, i_know_what_im_doing=True) as browser:
+    with Camoufox(headless=False, humanize=True, geoip=True, locale="en-US", i_know_what_im_doing=True) as browser:
         page = browser.new_page()
         # 自动关闭 alert 弹窗，避免阻塞 WebDriver 会话
         page.on("dialog", lambda d: d.accept())
