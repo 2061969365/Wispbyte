@@ -481,22 +481,111 @@ def _execute_reward_ad_watch(page, identifier: str) -> bool:
     return True
 
 
+AD_STEP_CLICK_JS = """() => {
+    // 1. 优先点击 'Watch ad to continue' 按钮
+    for (const b of document.querySelectorAll('button, a, [role="button"]')) {
+        const t = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const r = b.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (t.includes('watch ad to continue') || t === 'watch ad' || t.includes('watch ad to')) {
+            b.click();
+            return 'text:' + t.slice(0, 40);
+        }
+    }
+    // 2. 标准奖励页嵌入按钮（确保容器可见）
+    const btn = document.getElementById('embedWatchBtn');
+    const panel = document.getElementById('embedPlayBtn');
+    if (btn && panel && getComputedStyle(panel).display !== 'none') {
+        const r = btn.getBoundingClientRect();
+        if (r.width > 0 && getComputedStyle(btn).display !== 'none') {
+            btn.click();
+            return 'embedWatchBtn';
+        }
+    }
+    return null;
+}"""
+
+
+def run_ad_watch(page, identifier: str, budget_s: int = 130) -> bool:
+    safe_id = mask_server_id(identifier)
+    console_path = f"/servers/{identifier}/console"
+    start = time.time()
+    last_click = 0.0
+    last_log = 0.0
+    log(f"开始广告观看流程（最长 {budget_s}s）: {safe_id}")
+    while time.time() - start < budget_s:
+        try:
+            urls = [p.url for p in page.context.pages if not p.is_closed()]
+            if any(("rewardDone=1" in u or (console_path in u and "reward" not in u)) for u in urls):
+                log(f"✅ 广告完成（已回控制台/带 rewardDone）: {safe_id}")
+                return True
+
+            # 所有打开页面上尝试静音播放视频（防自动播放策略卡住广告）
+            for p in page.context.pages:
+                if p.is_closed():
+                    continue
+                try:
+                    p.evaluate("""() => {
+                        for (const v of document.querySelectorAll('video')) {
+                            v.muted = true;
+                            if (v.paused && v.readyState >= 2) { v.play().catch(()=>{}); }
+                        }
+                    }""")
+                except Exception:
+                    pass
+
+            now = time.time()
+            # 限频点击推进按钮（每次间隔 >= 8s，避免把广告流程点乱）
+            if now - last_click >= 8:
+                try:
+                    clicked = page.evaluate(AD_STEP_CLICK_JS)
+                    if clicked:
+                        last_click = now
+                        log(f"广告推进点击: {clicked}")
+                except Exception as e:
+                    log(f"广告按钮点击异常: {e}", "WARN")
+
+            # 若已经在控制台页面且状态变成 running/starting，视为广告/资格已生效
+            if console_path in page.url:
+                st = str(api_server_status(page, identifier) or "").lower()
+                if st in ("starting", "running", "booting", "installing"):
+                    log(f"✅ 服务器已进入 {st}: {safe_id}")
+                    return True
+
+            if now - last_log >= 20:
+                log(f"广告观看中... [{int(now - start)}s] url={page.url[:80]}")
+                last_log = now
+        except Exception as e:
+            log(f"广告循环异常: {str(e)[:100]}", "WARN")
+        time.sleep(2)
+    log(f"广告观看超时: {safe_id}", "WARN")
+    return False
+
+
 def handle_reward_ad_flow(page, identifier: str, console_url: str) -> bool:
     ad_flow_timeout = 35
     start = time.time()
     last_situation = None
+    saw_reward = False
     while time.time() - start < ad_flow_timeout:
         situation = _get_page_situation(page)
         if situation != last_situation:
             log(f"当前页面情况: {situation}")
             last_situation = situation
         if situation == "reward":
-            return _execute_reward_ad_watch(page, identifier)
+            saw_reward = True
+            return run_ad_watch(page, identifier, budget_s=130)
         elif situation == "adblocker":
             _handle_adblocker_page(page)
             time.sleep(2)
             continue
+        # 如果 URL 有 watch ad 中间页按钮也进入
+        if not saw_reward and time.time() - start > 5:
+            break
         time.sleep(1)
+    # 兜底：若页面上存在 'Watch ad to continue' 也尝试跑一次
+    if page.evaluate("() => (document.body.innerText || '').toLowerCase().includes('watch ad to continue')"):
+        return run_ad_watch(page, identifier, budget_s=120)
     log("广告流程跳过（无广告）")
     return True
 
