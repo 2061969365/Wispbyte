@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import List, Tuple
 
 import requests
+from camoufox import DefaultAddons
 from camoufox.sync_api import Camoufox
 
 LOGIN_URL = "https://wispbyte.com/client"
@@ -332,6 +333,8 @@ def _get_page_situation(page) -> str:
             const box = document.querySelector('.check-box');
             const title = document.querySelector('.check-title');
             if (box || (title && (title.textContent || '').toLowerCase().includes('adblocker'))) return 'adblocker';
+            const body = (document.body && document.body.innerText || '').toLowerCase();
+            if (body.includes('ad blocker detected') || body.includes('your ad blocker ate our ads') || body.includes('allow ads on wispbyte')) return 'adblocker';
             if (document.getElementById('embedWatchBtn') || document.getElementById('embedPlayBtn')) return 'reward';
             return 'unknown';
         }""") or "unknown"
@@ -341,9 +344,18 @@ def _get_page_situation(page) -> str:
 
 def _handle_adblocker_page(page) -> bool:
     try:
-        page.evaluate("() => { const btn = document.getElementById('recheck-btn'); if (btn) btn.click(); }")
-        log("已点击 'Check again'")
-        time.sleep(3)
+        ok = page.evaluate("""() => {
+            const b1 = document.getElementById('recheck-btn');
+            if (b1) { b1.click(); return true; }
+            for (const b of document.querySelectorAll('button, a, [role="button"]')) {
+                if ((b.innerText || b.textContent || '').trim().toLowerCase() === 'check again' && b.getBoundingClientRect().width > 0) {
+                    b.click(); return true;
+                }
+            }
+            return false;
+        }""")
+        log(f"广告拦截墙：已点击 'Check again' ({ok})")
+        time.sleep(4)
         return True
     except Exception as e:
         log(f"点击 'Check again' 失败: {e}", "WARN")
@@ -452,7 +464,7 @@ def _execute_reward_ad_watch(page, identifier: str) -> bool:
 
 
 def handle_reward_ad_flow(page, identifier: str, console_url: str) -> bool:
-    ad_flow_timeout = 15
+    ad_flow_timeout = 35
     start = time.time()
     last_situation = None
     while time.time() - start < ad_flow_timeout:
@@ -793,7 +805,9 @@ def restart_server(page, identifier: str) -> str:
 
 # ====================== 账号处理 ======================
 def _process_account_once(idx: int, email: str, password: str, tg_token: str, tg_chat: str) -> str:
-    with Camoufox(headless=False, humanize=True, geoip=True, locale="en-US", i_know_what_im_doing=True) as browser:
+    # Wispbyte 靠广告盈利，内置 uBlock Origin 会触发它的 "Your ad blocker ate our ads" 拦截墙
+    with Camoufox(headless=False, humanize=True, geoip=True, locale="en-US",
+                  exclude_addons=[DefaultAddons.UBO], i_know_what_im_doing=True) as browser:
         page = browser.new_page()
         # 自动关闭 alert 弹窗，避免阻塞 WebDriver 会话
         page.on("dialog", lambda d: d.accept())
