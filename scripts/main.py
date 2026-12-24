@@ -513,39 +513,46 @@ def run_ad_watch(page, identifier: str, budget_s: int = 130) -> bool:
     last_click = 0.0
     last_log = 0.0
     log(f"开始广告观看流程（最长 {budget_s}s）: {safe_id}")
+    seen_pages = set()
     while time.time() - start < budget_s:
         try:
-            urls = [p.url for p in page.context.pages if not p.is_closed()]
-            if any(("rewardDone=1" in u or (console_path in u and "reward" not in u)) for u in urls):
-                log(f"✅ 广告完成（已回控制台/带 rewardDone）: {safe_id}")
+            open_pages = [p for p in page.context.pages if not p.is_closed()]
+            # 新开的标签页切到前台，避免后台标签页被 Firefox 计时器节流卡住广告
+            for p in open_pages:
+                if id(p) not in seen_pages:
+                    seen_pages.add(id(p))
+                    try:
+                        p.bring_to_front()
+                        log(f"广告标签页聚焦: {p.url[:90]}")
+                    except Exception:
+                        pass
+                    break
+
+            urls = [p.url for p in open_pages]
+            # 原 console 标签页或任一新开页回到 console 且不带 reward 参数
+            if any((("rewardDone=1" in u) or (console_path in u and "reward" not in u)) for u in urls):
+                log(f"✅ 广告完成（有标签页回到控制台/rewardDone）: {safe_id}")
                 return True
 
-            # 所有打开页面上尝试静音播放视频（防自动播放策略卡住广告）
-            for p in page.context.pages:
-                if p.is_closed():
-                    continue
+            now = time.time()
+            # 所有打开的标签页上都做静音播放视频 + 限频点击推进按钮
+            for p in open_pages:
                 try:
                     p.evaluate("""() => {
                         for (const v of document.querySelectorAll('video')) {
                             v.muted = true;
-                            if (v.paused && v.readyState >= 2) { v.play().catch(()=>{}); }
+                            if (v.paused && v.readyState >= 1) { v.play().catch(()=>{}); }
                         }
                     }""")
+                    if now - last_click >= 10:
+                        clicked = p.evaluate(AD_STEP_CLICK_JS)
+                        if clicked:
+                            last_click = now
+                            log(f"广告推进点击 [{p.url[:50]}]: {clicked}")
                 except Exception:
                     pass
 
-            now = time.time()
-            # 限频点击推进按钮（每次间隔 >= 8s，避免把广告流程点乱）
-            if now - last_click >= 8:
-                try:
-                    clicked = page.evaluate(AD_STEP_CLICK_JS)
-                    if clicked:
-                        last_click = now
-                        log(f"广告推进点击: {clicked}")
-                except Exception as e:
-                    log(f"广告按钮点击异常: {e}", "WARN")
-
-            # 若已经在控制台页面且状态变成 running/starting，视为广告/资格已生效
+            # 若原页面已在控制台且服务器状态已启动，视为成功
             if console_path in page.url:
                 st = str(api_server_status(page, identifier) or "").lower()
                 if st in ("starting", "running", "booting", "installing"):
@@ -553,7 +560,7 @@ def run_ad_watch(page, identifier: str, budget_s: int = 130) -> bool:
                     return True
 
             if now - last_log >= 20:
-                log(f"广告观看中... [{int(now - start)}s] url={page.url[:80]}")
+                log(f"广告观看中... [{int(now - start)}s] tabs={len(open_pages)} urls={[u[:65] for u in urls]}")
                 last_log = now
         except Exception as e:
             log(f"广告循环异常: {str(e)[:100]}", "WARN")
@@ -846,11 +853,9 @@ def restart_server(page, identifier: str) -> str:
     block_ads_modals(page)
     dismiss_guide_dialog(page)
 
-    solve_turnstile_for_api(page, identifier, timeout=50)
-
-    log(f"等待安装完成（最多 60s）: {safe_id}")
+    log(f"等待安装完成（最多 30s）: {safe_id}")
     install_start = time.time()
-    while time.time() - install_start < 60:
+    while time.time() - install_start < 30:
         if api_is_installing(page, identifier) is False:
             log("✅ 安装完成")
             break
@@ -880,7 +885,7 @@ def restart_server(page, identifier: str) -> str:
                     api_success = True
                     break
                 return "deferred"
-            if "CAPTCHA" in str(result.get("error", "")) and captcha_solve_attempts < 2:
+            if ("CAPTCHA" in str(result.get("error", "")) or "captcha" in str(result.get("message", "")).lower()) and captcha_solve_attempts < 2:
                 captcha_solve_attempts += 1
                 log("API 报验证码门槛，补过 Turnstile 后重试...", "WARN")
                 if solve_turnstile_for_api(page, identifier, timeout=45):
@@ -903,11 +908,17 @@ def restart_server(page, identifier: str) -> str:
     if click_power_button(page, timeout=5):
         time.sleep(3)
         handle_reward_ad_flow(page, identifier, console_url)
-        solve_turnstile_for_api(page, identifier, timeout=45)
         safe_goto(page, console_url)
         time.sleep(3)
         if wait_for_server_running(page, identifier, timeout=90):
             return "ok"
+    # 最后仍因 CAPTCHA 受阻时再尝试一次验证码通道
+    result = api_server_action(page, identifier, "start", retries=1)
+    if "CAPTCHA" in str(result.get("error", "")):
+        if solve_turnstile_for_api(page, identifier, timeout=40):
+            api_server_action(page, identifier, "start", retries=1)
+            if wait_for_server_running(page, identifier, timeout=60):
+                return "ok"
     log(f"❌ 服务器 {safe_id} 启动失败", "ERROR")
     return "fail"
 
