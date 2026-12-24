@@ -257,13 +257,17 @@ def api_captcha_status_valid(page) -> bool:
 
 def ensure_turnstile_widget(page) -> bool:
     try:
-        return bool(page.evaluate("""async (sitekey) => {
+        ok = page.evaluate("""async (sitekey) => {
             function mount() {
-                if (!window.turnstile) return false;
-                if (document.getElementById('wb-ts-widget')) return true;
+                if (!window.turnstile) return 'no-turnstile-api';
+                try { if (window.turnstile.remove) window.turnstile.remove(); } catch (e) {}
+                const old = document.getElementById('wb-ts-widget');
+                if (old && old.parentNode) old.parentNode.removeChild(old);
+                window.__wbTok = '';
+                window.__wbTokErr = 0;
                 const div = document.createElement('div');
                 div.id = 'wb-ts-widget';
-                div.style.cssText = 'position:fixed;right:8px;bottom:8px;z-index:2147483647;';
+                div.style.cssText = 'position:fixed;left:20px;bottom:20px;z-index:2147483647;background:#fff;';
                 document.body.appendChild(div);
                 try {
                     window.turnstile.render('#wb-ts-widget', {
@@ -271,19 +275,21 @@ def ensure_turnstile_widget(page) -> bool:
                         callback: function(t) { window.__wbTok = t; },
                         'error-callback': function() { window.__wbTokErr = (window.__wbTokErr || 0) + 1; }
                     });
-                    return true;
-                } catch (e) { return false; }
+                    return 'ok';
+                } catch (e) { return 'render-err:' + (e && e.message ? e.message : String(e)); }
             }
             if (window.turnstile) return mount();
             return await new Promise(resolve => {
                 const s = document.createElement('script');
                 s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
                 s.onload = () => resolve(mount());
-                s.onerror = () => resolve(false);
+                s.onerror = () => resolve('script-load-err');
                 document.head.appendChild(s);
-                setTimeout(() => resolve(!!window.turnstile), 8000);
+                setTimeout(() => resolve(window.turnstile ? mount() : 'script-timeout'), 10000);
             });
-        }""", WB_SITEKEY))
+        }""", WB_SITEKEY)
+        log(f"注入 Turnstile 组件结果: {ok}")
+        return ok == "ok"
     except Exception as e:
         log(f"注入 Turnstile 组件异常: {e!r}", "WARN")
         return False
@@ -298,8 +304,14 @@ def solve_turnstile_for_api(page, identifier: str, timeout: int = 90) -> bool:
         pass
 
     log("处理启动验证码（自注入 Turnstile 组件）...")
-    ensure_turnstile_widget(page)
-    time.sleep(2)
+    if not ensure_turnstile_widget(page):
+        log("自注入 Turnstile 失败，检查页面状态", "WARN")
+        shot_now = take_screenshot(page, 99, "ts-inject-fail")
+        return False
+    time.sleep(3)
+    frames_count = sum(1 for f in page.frames if "challenges.cloudflare.com" in (f.url or ""))
+    ts_err = page.evaluate("() => window.__wbTokErr || 0")
+    log(f"启动验证码初始状态: frames={frames_count}, errCount={ts_err}, url={page.url[:90]}")
     if not solve_turnstile(page, timeout_s=max(timeout, 90), tag="启动验证码"):
         # 即使 iframe solved 状态未检测到，再读一次 token 兜底
         tok = page.evaluate("() => window.__wbTok || (document.querySelector('input[name=\"cf-turnstile-response\"]') || {}).value || ''")
@@ -408,10 +420,16 @@ def _wait_for_ad_completion(page, identifier: str, timeout: int = 150) -> bool:
     start = time.time()
     console_path = f"/servers/{identifier}/console"
     last_log = 0
+    # 广告播放期间辅助视频 play
+    try:
+        page.evaluate("() => { const v = document.querySelector('video'); if (v && v.paused) v.play().catch(()=>{}); }")
+    except Exception:
+        pass
     while time.time() - start < timeout:
         try:
+            urls = [p.url for p in page.context.pages]
             current_url = page.url
-            if "rewardDone=1" in current_url or console_path in current_url:
+            if any(("rewardDone=1" in u or console_path in u) for u in urls):
                 log(f"✅ 广告完成: {safe_id}")
                 return True
             st = page.evaluate("""() => {
@@ -739,7 +757,7 @@ def restart_server(page, identifier: str) -> str:
     block_ads_modals(page)
     dismiss_guide_dialog(page)
 
-    solve_turnstile_for_api(page, identifier, timeout=90)
+    solve_turnstile_for_api(page, identifier, timeout=50)
 
     log(f"等待安装完成（最多 60s）: {safe_id}")
     install_start = time.time()
@@ -755,6 +773,7 @@ def restart_server(page, identifier: str) -> str:
         log(f"服务器已处于 {pre_status}，跳过 API 启动")
         api_success = True
 
+    captcha_solve_attempts = 0
     for _ in range(2):
         if api_success:
             break
@@ -772,18 +791,19 @@ def restart_server(page, identifier: str) -> str:
                     api_success = True
                     break
                 return "deferred"
-            if "CAPTCHA" in str(result.get("error", "")):
+            if "CAPTCHA" in str(result.get("error", "")) and captcha_solve_attempts < 2:
+                captcha_solve_attempts += 1
                 log("API 报验证码门槛，补过 Turnstile 后重试...", "WARN")
-                if solve_turnstile_for_api(page, identifier, timeout=90):
+                if solve_turnstile_for_api(page, identifier, timeout=45):
                     r2 = api_server_action(page, identifier, action, retries=1)
                     if not r2.get("error") and "successfully" in str(r2.get("message", "")).lower():
                         log(f"API {action} 成功（验证码补过后）")
                         api_success = True
                         break
         if not api_success:
-            time.sleep(10)
+            time.sleep(5)
 
-    if wait_for_server_running(page, identifier, timeout=240):
+    if wait_for_server_running(page, identifier, timeout=90):
         return "ok"
 
     log("启动保底 UI 方案...")
@@ -794,10 +814,10 @@ def restart_server(page, identifier: str) -> str:
     if click_power_button(page, timeout=5):
         time.sleep(3)
         handle_reward_ad_flow(page, identifier, console_url)
-        solve_turnstile_for_api(page, identifier, timeout=90)
+        solve_turnstile_for_api(page, identifier, timeout=45)
         safe_goto(page, console_url)
         time.sleep(3)
-        if wait_for_server_running(page, identifier, timeout=240):
+        if wait_for_server_running(page, identifier, timeout=90):
             return "ok"
     log(f"❌ 服务器 {safe_id} 启动失败", "ERROR")
     return "fail"
