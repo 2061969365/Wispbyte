@@ -172,10 +172,27 @@ WB_BOX_JS = """() => {
 }"""
 
 
+def try_click_ts_frame(page) -> bool:
+    """在 Turnstile iframe 内直接点击复选框（若 DOM 可访问）；否则返回 False 走坐标点击。"""
+    for f in page.frames:
+        if "challenges.cloudflare.com" not in (f.url or ""):
+            continue
+        for sel in ('input[type="checkbox"]', '[role="checkbox"]', 'label'):
+            try:
+                loc = f.locator(sel).first
+                if loc.count() > 0:
+                    loc.click(timeout=3000)
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def solve_turnstile(page, timeout_s=75, tag="Turnstile") -> bool:
     log(f"等待 {tag} 验证...")
     start = time.time()
     attempt = 0
+    first_seen = None
     while time.time() - start < timeout_s:
         try:
             if page.evaluate(CHECK_TS_SOLVED_JS):
@@ -199,19 +216,28 @@ def solve_turnstile(page, timeout_s=75, tag="Turnstile") -> bool:
                 if b0:
                     boxes.append(b0)
             if boxes:
+                if first_seen is None:
+                    first_seen = time.time()
+                    time.sleep(2)  # 等组件进入可交互状态再点
+                if time.time() - first_seen < 3:
+                    time.sleep(0.5)
+                    continue
                 box = boxes[attempt % len(boxes)]
-                offset = 27 if attempt % 3 != 2 else min(90, box["w"] * 0.3)
-                x, y = box["x"] + offset, box["y"] + box["h"] / 2
-                try:
-                    page.mouse.move(x - 45, y + 22, steps=8)
-                    time.sleep(0.12)
-                    page.mouse.move(x, y, steps=6)
-                    page.mouse.click(x, y)
-                    log(f"尝试点击 {tag} ({int(x)},{int(y)}) 第 {attempt + 1} 次")
-                except Exception:
-                    pass
+                if attempt % 3 == 0 and try_click_ts_frame(page):
+                    log(f"iframe 内点击 {tag} 复选框")
+                else:
+                    offset = 27 if attempt % 3 != 2 else min(90, box["w"] * 0.3)
+                    x, y = box["x"] + offset, box["y"] + box["h"] / 2
+                    try:
+                        page.mouse.move(x - 45, y + 22, steps=8)
+                        time.sleep(0.12)
+                        page.mouse.move(x, y, steps=6)
+                        page.mouse.click(x, y)
+                        log(f"尝试点击 {tag} ({int(x)},{int(y)}) 第 {attempt + 1} 次")
+                    except Exception:
+                        pass
                 attempt += 1
-                for _ in range(5):
+                for _ in range(8):
                     time.sleep(1)
                     if page.evaluate(CHECK_TS_SOLVED_JS):
                         log(f"✅ {tag} 验证成功")
