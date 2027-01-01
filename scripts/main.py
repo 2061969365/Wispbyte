@@ -286,45 +286,86 @@ def api_captcha_status_valid(page) -> bool:
 
 def ensure_turnstile_widget(page) -> bool:
     try:
-        ok = page.evaluate("""async (sitekey) => {
-            function mount() {
-                if (!window.turnstile) return 'no-turnstile-api';
-                try { if (window.turnstile.remove) window.turnstile.remove(); } catch (e) {}
-                const old = document.getElementById('wb-ts-widget');
-                if (old && old.parentNode) old.parentNode.removeChild(old);
-                window.__wbTok = '';
-                window.__wbTokErr = 0;
-                const div = document.createElement('div');
-                div.id = 'wb-ts-widget';
-                div.style.cssText = 'position:fixed;left:20px;bottom:20px;z-index:2147483647;background:#fff;';
-                document.body.appendChild(div);
-                try {
-                    window.turnstile.render('#wb-ts-widget', {
-                        sitekey: sitekey,
-                        callback: function(t) { window.__wbTok = t; },
-                        'error-callback': function() { window.__wbTokErr = (window.__wbTokErr || 0) + 1; }
-                    });
-                    return 'ok';
-                } catch (e) { return 'render-err:' + (e && e.message ? e.message : String(e)); }
-            }
-            if (!window.turnstile) {
-                const has = [...document.scripts].some(s => (s.src || '').includes('challenges.cloudflare.com/turnstile'));
-                if (!has) {
-                    const s = document.createElement('script');
-                    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-                    s.async = true;
-                    document.head.appendChild(s);
-                }
-                const t0 = Date.now();
-                while (!window.turnstile && Date.now() - t0 < 12000) {
-                    await new Promise(r => setTimeout(r, 200));
-                }
-            }
-            if (!window.turnstile) return 'script-timeout';
-            return mount();
-        }""", WB_SITEKEY)
-        log(f"注入 Turnstile 组件结果: {ok}")
-        return ok == "ok"
+        page.evaluate("""() => {
+            const old = document.getElementById('wb-ts-widget');
+            if (old && old.parentNode) old.parentNode.removeChild(old);
+            const st = document.getElementById('wb-ts-status');
+            if (st && st.parentNode) st.parentNode.removeChild(st);
+        }""")
+        code = """
+(function () {
+  function mark(v) {
+    try {
+      var m = document.getElementById('wb-ts-status');
+      if (!m) { m = document.createElement('div'); m.id = 'wb-ts-status'; m.style.display = 'none'; document.body.appendChild(m); }
+      m.setAttribute('data-v', String(v));
+    } catch (e) {}
+  }
+  function mount() {
+    if (!window.turnstile) { mark('no-turnstile-api'); return; }
+    try { if (window.turnstile.remove) window.turnstile.remove(); } catch (e) {}
+    var old = document.getElementById('wb-ts-widget');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+    var div = document.createElement('div');
+    div.id = 'wb-ts-widget';
+    div.style.cssText = 'position:fixed;left:20px;bottom:20px;z-index:2147483647;background:#fff;';
+    document.body.appendChild(div);
+    try {
+      window.turnstile.render('#wb-ts-widget', {
+        sitekey: __SITEKEY__,
+        callback: function (t) { window.__wbTok = t; mark('token:' + t.length); },
+        'error-callback': function () { window.__wbTokErr = (window.__wbTokErr || 0) + 1; mark('error'); }
+      });
+      mark('mounted');
+    } catch (e) { mark('render-err:' + ((e && e.message) || e)); }
+  }
+  if (window.turnstile) { mount(); return; }
+  var has = false;
+  try { has = [].slice.call(document.scripts).some(function (s) { return (s.src || '').indexOf('challenges.cloudflare.com/turnstile') !== -1; }); } catch (e) {}
+  if (!has) {
+    var sc = document.createElement('script');
+    sc.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    sc.async = true;
+    document.head.appendChild(sc);
+  }
+  var t0 = Date.now();
+  (function loop() {
+    if (window.turnstile) { mount(); return; }
+    if (Date.now() - t0 > 15000) { mark('script-timeout'); return; }
+    setTimeout(loop, 250);
+  })();
+})();
+""".replace("__SITEKEY__", json.dumps(WB_SITEKEY))
+        # Camoufox 下 page.evaluate 在隔离世界执行，看不到主世界的 window.turnstile；
+        # 因此在主世界插入 inline script 完成加载/渲染，并通过共享 DOM 读取状态。
+        page.evaluate("""(code) => {
+            const s = document.createElement('script');
+            s.textContent = code;
+            document.head.appendChild(s);
+        }""", code)
+        end = time.time() + 20
+        last = None
+        while time.time() < end:
+            try:
+                st = page.evaluate("""() => {
+                    const m = document.getElementById('wb-ts-status');
+                    const d = document.getElementById('wb-ts-widget');
+                    const r = d ? d.getBoundingClientRect() : null;
+                    return {v: m ? m.getAttribute('data-v') : '', w: r ? r.width : 0, h: r ? r.height : 0};
+                }""") or {}
+            except Exception:
+                st = {}
+            last = st
+            v = str(st.get("v") or "")
+            if v.startswith("render-err") or v in ("script-timeout", "no-turnstile-api"):
+                log(f"注入 Turnstile 组件结果: {v}")
+                return False
+            if st.get("w", 0) > 50 and st.get("h", 0) > 20:
+                log(f"注入 Turnstile 组件结果: ok（{v or 'mounted'}）")
+                return True
+            time.sleep(0.5)
+        log(f"注入 Turnstile 组件结果: timeout state={last}")
+        return False
     except Exception as e:
         log(f"注入 Turnstile 组件异常: {e!r}", "WARN")
         return False
