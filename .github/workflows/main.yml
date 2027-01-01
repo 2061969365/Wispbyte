@@ -19,7 +19,7 @@ permissions:
 jobs:
   restart:
     name: 执行重启脚本
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -33,24 +33,14 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: 安装系统依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb
-
       - name: 安装 Camoufox 依赖
         run: |
           python -m pip install --upgrade pip
           pip install "camoufox[geoip]" requests
 
-      - name: 启用 WARP 网络
-        uses: fscarmen/warp-on-actions@v1.3
-        with:
-          stack: dual
-          mode: client
-
       - name: Resolve Camoufox dir
         id: cfp
+        shell: bash
         run: |
           python - <<'PY' >> "$GITHUB_OUTPUT"
           from camoucore.camoucat.pkgman import INSTALL_DIR
@@ -80,6 +70,8 @@ jobs:
 
       - name: 执行重启脚本
         env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
           WISPBYTE_1: ${{ secrets.WISPBYTE_1 }}
           WISPBYTE_2: ${{ secrets.WISPBYTE_2 }}
           WISPBYTE_3: ${{ secrets.WISPBYTE_3 }}
@@ -88,7 +80,7 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           INPUT_ACCOUNTS: ${{ inputs.accounts }}
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u scripts/main.py
+        run: python -u scripts/main.py
 
       - name: 上传截图
         if: always()

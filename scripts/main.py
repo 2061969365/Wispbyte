@@ -60,6 +60,9 @@ def send_tg_photo(token: str, chat_id: str, photo_path: str, caption: str):
 
 
 def restart_warp():
+    if os.name == "nt":
+        log("Windows runner 无 WARP，跳过换 IP", "WARN")
+        return False
     log("正在重启 WARP 以更换 IP...")
     try:
         old_ip = requests.get("https://api.ipify.org", timeout=10).text
