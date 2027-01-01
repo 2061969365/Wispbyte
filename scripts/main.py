@@ -307,15 +307,21 @@ def ensure_turnstile_widget(page) -> bool:
                     return 'ok';
                 } catch (e) { return 'render-err:' + (e && e.message ? e.message : String(e)); }
             }
-            if (window.turnstile) return mount();
-            return await new Promise(resolve => {
-                const s = document.createElement('script');
-                s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-                s.onload = () => resolve(mount());
-                s.onerror = () => resolve('script-load-err');
-                document.head.appendChild(s);
-                setTimeout(() => resolve(window.turnstile ? mount() : 'script-timeout'), 10000);
-            });
+            if (!window.turnstile) {
+                const has = [...document.scripts].some(s => (s.src || '').includes('challenges.cloudflare.com/turnstile'));
+                if (!has) {
+                    const s = document.createElement('script');
+                    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+                    s.async = true;
+                    document.head.appendChild(s);
+                }
+                const t0 = Date.now();
+                while (!window.turnstile && Date.now() - t0 < 12000) {
+                    await new Promise(r => setTimeout(r, 200));
+                }
+            }
+            if (!window.turnstile) return 'script-timeout';
+            return mount();
         }""", WB_SITEKEY)
         log(f"注入 Turnstile 组件结果: {ok}")
         return ok == "ok"
